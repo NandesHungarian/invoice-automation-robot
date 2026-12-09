@@ -35,6 +35,18 @@ The Apps Script editor only contains this small file. `kodFrissitese()` download
 stores it in the script cache in chunks and evaluates it. A `git push` therefore deploys the robot, and the
 tests in this repository check exactly the code that runs.
 
+### Logical modules inside Code.gs
+The robot is one file because the loader pulls a single file from GitHub. Inside, it is grouped like this:
+
+| Module | Main functions |
+|---|---|
+| Intake | `doPost`, `gmailCsatolmanyokMentese`, `driveFeltoltottek`, `beolvasottFeldolgozasa` |
+| Reading invoices | `szamlaOlvasas_`, `pdfSzoveg_`, `pdfAdatok_`, `geminiSzamlaAdatok_` |
+| Storage | `fajlMentese_`, `utvonal_`, `sorHozzaadasa_` |
+| Reconciliation | `egyeztetes`, `bankEgyeztetes`, `bankParositas_`, `kifizetesAllapot_` |
+| Dashboard and sheet layout | `osszesito`, `kimutatasAdatok_`, `formazas_` |
+| Notifications | `hetiOsszefoglaloHaKell_`, `hetiOsszefoglaloTartalom_` |
+
 ## Key decisions
 
 **The tax authority's data is the backbone.** Every Hungarian B2B invoice is reported to NAV, and szamlazz.hu
@@ -72,6 +84,9 @@ inside quoted strings. Without this every dashboard formula showed `#ERROR!`.
 - Bank exports with salaries and names never leave the private Drive.
 - Tests use synthetic or anonymised data.
 - Secrets (tokens, per-company keys, API keys) live in Script Properties or Cloudflare secrets, never in the code.
+- The Worker passes its token to Apps Script as a URL parameter. This is a platform limit, not a choice:
+  an Apps Script web app cannot read request headers. The token is a long random string that only the Worker
+  and the script know.
 
 ## Testing
 

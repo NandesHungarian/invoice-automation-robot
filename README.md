@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/NandesHungarian/invoice-automation-robot/actions/workflows/test.yml/badge.svg)](https://github.com/NandesHungarian/invoice-automation-robot/actions/workflows/test.yml)
 
-A small robot that keeps the books of two family-run agricultural companies in Hungary up to date by itself.
+A robot that keeps track of every invoice and bank payment for two family-run farming companies in Hungary.
 It collects every invoice and bank transaction into one Google Sheet, matches payments to invoices,
 and tells the owners what is overdue, what is due this week and which documents are missing.
 
@@ -72,24 +72,36 @@ Bank transactions come in through szamlazz.hu's bank feed (or an uploaded statem
 - **Monday email:** overdue, due this week, missing documents, and a warning if no bank data has arrived for days.
 
 <p align="center">
+  <img src="docs/dashboard.png" alt="The one-page finance dashboard: six tiles, a cumulative income and spending chart, top suppliers, the list of invoices to pay and a spending breakdown by category. Amounts and partner names are blurred." width="100%">
+  <br><sub>The finance dashboard (in Hungarian, as the owners use it). Amounts and partner names are blurred.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/missing-pdfs.png" alt="The Missing PDFs tab: invoices the tax authority knows about but whose PDF has not arrived yet, with a link to each row." width="80%">
+  <br><sub>Missing PDFs: invoices the tax authority knows about, but whose PDF has not arrived yet.</sub>
+</p>
+
+<p align="center">
   <img src="docs/invoice-log.png" alt="The invoice log for one company. Partner names, amounts and invoice numbers are blurred. Statuses are colour-coded and a note explains an uncertain bank match." width="100%">
   <br><sub>The invoice log (column headers in Hungarian). Names, amounts and invoice numbers are replaced with fake text and blurred.</sub>
 </p>
 
 ## Results after one month
 
-| | |
+| Result | |
 |---|---|
 | **106** documents | two companies, one log |
 | **257** bank transactions | 61 matched to invoices, the rest mostly categorised |
 | **37** paper invoices | split out of a 40-page scanned batch |
 | **34** missing PDFs | previously unknown, now a list to request from suppliers |
-| **0** manual typing | refreshes every hour |
+| **0** typing by hand | it refreshes every hour; people only decide the cases it flags |
 
 ## Where AI is used, and where it is not
 
-- **Claude as a development partner.** I wrote and debugged the code step by step with Claude.
-  Bugs found in real data were turned into tests, which is why the repository has around 300 assertions.
+- **Claude as a development partner.** I decided what the robot should do and how: the workflow, what counts
+  as a match, what gets flagged and what the owners need to see. I checked every change against our real invoices
+  and bank statements. Claude was my pair programmer for the code. Bugs found in real data were turned into tests,
+  which is why the repository has around 300 assertions.
 - **Gemini only for hard documents.** Most PDFs are read correctly by plain OCR plus pattern matching.
   Gemini is called only when the invoice number, date or amount cannot be found, using the cheapest model,
   and the code stops at 50 calls a month so cost cannot run away.
