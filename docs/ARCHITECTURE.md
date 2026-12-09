@@ -47,6 +47,29 @@ The robot is one file because the loader pulls a single file from GitHub. Inside
 | Dashboard and sheet layout | `osszesito`, `kimutatasAdatok_`, `formazas_` |
 | Notifications | `hetiOsszefoglaloHaKell_`, `hetiOsszefoglaloTartalom_` |
 
+## Deployment and rollback
+
+**What runs.** The loader always runs the latest `Code.gs` on the branch set in `BETOLTO.AG` (`main`).
+Scheduled runs and the web app use a cached copy and check GitHub at most every 10 minutes.
+Functions started by hand check GitHub first, so a fix is live immediately.
+
+**What happens if broken code reaches `main`.** Before switching, the loader checks the new code: it must be
+long enough, contain the core functions (`doPost`, `egyeztetes`, `bankEgyeztetes`, `gmailCsatolmanyokMentese`)
+and compile. If any check fails, it keeps running the last good version and logs why. The last good version is
+also saved to Drive, so the robot keeps working even if GitHub is unreachable and the cache has expired.
+
+These checks catch broken files and syntax errors, not logic bugs. Logic is covered by the test suite, which I run
+before every push and which GitHub Actions runs on every push in this repository.
+
+**How to roll back.** `git revert <commit>` and push. The robot picks up the reverted code within 10 minutes,
+or immediately after running `kodFrissitese()`, which logs the date and message of the commit it loaded.
+
+**Pinning a version.** `BETOLTO.AG` is passed to the GitHub API as a `ref`, so it can also be a tag or a commit SHA.
+Setting it to a release tag such as `v1.2` freezes the robot on that version until it is changed back to `main`.
+
+**What I would add next.** A `stable` branch that only moves forward after the tests pass in CI, with the loader
+reading from `stable`. Today `main` is used directly, because one person deploys and the tests run before each push.
+
 ## Key decisions
 
 **The tax authority's data is the backbone.** Every Hungarian B2B invoice is reported to NAV, and szamlazz.hu

@@ -88,13 +88,15 @@ Bank transactions come in through szamlazz.hu's bank feed (or an uploaded statem
 
 ## Results after one month
 
-| Result | |
+| Metric | Outcome |
 |---|---|
-| **106** documents | two companies, one log |
-| **257** bank transactions | 61 matched to invoices, the rest mostly categorised |
-| **37** paper invoices | split out of a 40-page scanned batch |
-| **34** missing PDFs | previously unknown, now a list to request from suppliers |
-| **0** typing by hand | it refreshes every hour; people only decide the cases it flags |
+| Documents processed | 106 |
+| Bank transactions | 257 |
+| Matched to invoices | 61 |
+| Missing PDFs identified | 34 |
+| Manual data entry | 0 |
+
+Nobody types anything in. People only decide the cases the robot flags for review.
 
 ## Where AI is used, and where it is not
 
@@ -140,6 +142,12 @@ docs/
 
 The code uses Hungarian names and comments because it was written for Hungarian users and accountants.
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the main parts in English.
+
+## Deployment and rollback
+
+The Apps Script project only holds the small loader (`Betolto.gs`). It runs the latest `Code.gs` from the `main`
+branch: it checks GitHub at most every 10 minutes, and manually started functions check right away.
+Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#deployment-and-rollback).
 
 ## Running the tests
 
