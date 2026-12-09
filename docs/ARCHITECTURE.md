@@ -1,0 +1,105 @@
+# Architecture and design decisions
+
+This page explains how the robot is put together, in English. The code itself uses Hungarian names;
+the glossary at the end maps the main ones.
+
+## Components
+
+```
+szamlazz.hu ──push XML──▶ Cloudflare Worker ──POST──▶ Apps Script web app (doPost)
+Gmail ───────────────hourly trigger──────────────▶ Apps Script (gmailCsatolmanyokMentese)
+Drive "Invoices" folder ─hourly trigger──────────▶ Apps Script (driveFeltoltottek)
+                                                      │
+                     ┌────────────────────────────────┼─────────────────────────────┐
+                     ▼                                ▼                             ▼
+     Drive: company/direction/year/month    Google Sheet "invoice log"    Monday summary email
+                                             (one tab per company, Bank tab,
+                                              Missing PDFs tab, dashboard)
+```
+
+### Cloudflare Worker (`worker/index.js`)
+szamlazz.hu can push every invoice, every invoice downloaded from the tax authority (NAV) and every bank
+transaction to a URL, but it expects a specific XML acknowledgement. Apps Script web apps always answer with a redirect (302),
+which szamlazz.hu does not follow. The Worker sits in between: it answers szamlazz.hu
+correctly and forwards the payload to Apps Script with a shared token. It returns HTTP 200 only after the
+invoice is saved; on any error it returns 5xx, and szamlazz.hu retries for up to 72 hours, so a temporary
+failure never loses an invoice. Each company has its own key, so the
+robot knows which company an invoice belongs to.
+
+### Apps Script robot (`apps-script/Code.gs`)
+Everything else happens here, under the owner's Google account, using Gmail, Drive and Sheets directly.
+Two time-driven triggers run it every hour.
+
+### Loader (`apps-script/Betolto.gs`)
+The Apps Script editor only contains this small file. `kodFrissitese()` downloads `Code.gs` from GitHub,
+stores it in the script cache in chunks and evaluates it. A `git push` therefore deploys the robot, and the
+tests in this repository check exactly the code that runs.
+
+## Key decisions
+
+**The tax authority's data is the backbone.** Every Hungarian B2B invoice is reported to NAV, and szamlazz.hu
+can download them. A row from NAV is certain, while a PDF from an email may be a duplicate, a reminder or a
+private bill. So PDFs are attached to NAV rows (by invoice number, then by issuer tax number and total), never
+the other way round.
+
+**Free first, AI last.** A PDF is first converted to text with Google Drive's built-in OCR (free), then parsed
+with patterns that handle Hungarian invoice layouts: labels and values on separate lines, OCR noise inside
+numbers, dates written several ways. Only if the invoice number, date, amount, currency or tax number is missing
+or suspicious is the file sent to Gemini with a strict JSON schema. A monthly counter in Script Properties stops
+at 50 calls. Electronically generated PDFs and invoices from invoicing software are never sent to Gemini,
+because plain parsing reads them exactly.
+
+**Never guess on money.** Bank matching runs in two rounds:
+1. the invoice number appears in the transfer reference,
+2. the amount matches exactly and there is only one candidate invoice in the period.
+
+When several transfers point to the same invoice, they are added up and compared with the total
+("paid in several transfers", or "amount differs"). If round 2 finds a match but the reference mentions a different invoice, the result depends on the partner name:
+same partner means paid, a different one means "check this". Each status cell gets a note listing the transfers
+it is based on and what to verify.
+
+**Idempotent and restartable.** Apps Script stops a run after 6 minutes. Every document gets an ID
+(an MD5 of the PDF, or the szamlazz.hu ID), so a file is never added twice. Long loops check a time budget
+and leave the rest for the next hourly run, and sheet writes go through `LockService` so overlapping runs cannot
+corrupt the log.
+
+**Locale-proof formulas.** With a Hungarian spreadsheet locale, formula arguments are separated by `;`, not `,`.
+The robot detects the separator once with a test formula and converts every formula it writes, skipping commas
+inside quoted strings. Without this every dashboard formula showed `#ERROR!`.
+
+**Privacy by design.**
+- Emails addressed to the owner personally (doctor's bills, private purchases) are recognised and not saved.
+- Bank exports with salaries and names never leave the private Drive.
+- Tests use synthetic or anonymised data.
+- Secrets (tokens, per-company keys, API keys) live in Script Properties or Cloudflare secrets, never in the code.
+
+## Testing
+
+`teszt.mjs`, `teszt-lapok.mjs` and `teszt-betolto.mjs` load `Code.gs` into a Node `vm` sandbox with mocked
+`SpreadsheetApp`, `DriveApp`, `GmailApp`, `UrlFetchApp` and so on. Pure functions (parsing, matching, email
+content) are tested directly. Sheet formatting and the dashboard are tested against a mock that records
+formulas, rules and charts. Run everything with `npm test`.
+
+## Glossary of the main functions
+
+| Hungarian name | What it does |
+|---|---|
+| `beallitas` | one-time setup: generates the token and per-company keys |
+| `idozitoBekapcsolasa` | installs the hourly triggers |
+| `doPost` | web app entry point for the Worker |
+| `gmailCsatolmanyokMentese` | saves invoice PDFs from Gmail |
+| `driveFeltoltottek` | processes PDFs and phone photos dropped into Drive |
+| `szamlaOlvasas_` | reads an invoice: OCR first, Gemini if needed |
+| `pdfAdatok_` | pattern-based parser for invoice text |
+| `cegFelismerese_` | decides which company a document belongs to |
+| `egyeztetes` | matches NAV rows with PDFs, sets OK / MISSING PDF |
+| `bankEgyeztetes`, `bankParositas_` | imports bank transactions and matches them to invoices |
+| `kifizetesAllapot_` | payment status and the explanatory cell note |
+| `osszesito` | builds the one-page finance dashboard |
+| `hetiOsszefoglaloHaKell_` | sends the Monday email |
+| `keplet_` | converts formulas to the spreadsheet's locale |
+| `kodFrissitese` (loader) | pulls the latest code from GitHub |
+
+Common words: *számla* invoice, *bejövő / kimenő* incoming / outgoing, *cég* company, *partner* partner,
+*bruttó* gross total, *fizetési határidő* due date, *kifizetve* paid, *egyeztetés* reconciliation,
+*hiányzó* missing, *ellenőrizd* check this, *kézzel rendezve* settled manually.

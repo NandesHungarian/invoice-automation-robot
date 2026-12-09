@@ -1,0 +1,10 @@
+{
+  "name": "invoice-automation-robot",
+  "private": true,
+  "type": "module",
+  "description": "Google Apps Script robot that collects, reads and reconciles invoices and bank transactions.",
+  "scripts": {
+    "test": "node teszt.mjs && node teszt-lapok.mjs && node teszt-betolto.mjs"
+  },
+  "engines": { "node": ">=20" }
+}

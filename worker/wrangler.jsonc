@@ -1,0 +1,9 @@
+// Cloudflare Workers Builds: a dashboardon ezt a mappát (worker)
+// kell gyökérkönyvtárnak megadni. A változókat (APPS_SCRIPT_URL,
+// APPS_SCRIPT_TOKEN) a dashboardon kell felvenni, nem ide.
+{
+  "name": "szamla-fogado",
+  "main": "index.js",
+  "compatibility_date": "2025-06-01",
+  "keep_vars": true
+}
