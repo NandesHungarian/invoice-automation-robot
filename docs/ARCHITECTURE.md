@@ -41,7 +41,9 @@ The robot is one file because the loader pulls a single file from GitHub. Inside
 | Module | Main functions |
 |---|---|
 | Intake | `doPost`, `gmailCsatolmanyokMentese`, `driveFeltoltottek`, `beolvasottFeldolgozasa` |
-| Reading invoices | `szamlaOlvasas_`, `pdfSzoveg_`, `pdfAdatok_`, `geminiSzamlaAdatok_` |
+| Reading invoices | `szamlaOlvasas_`, `pdfSzoveg_`, `pdfAdatok_`, `geminiSzamlaAdatok_`, `nemSzamlaIrat_` |
+| Photos and scanned batches | `fotoCsoportok_`, `fotoSzamlaMentese_`, `kotegKezelese_`, `pdfSzetvagasa_` |
+| Bank confirmations | `bankIgazolas_`, `igazolasOlvasas_`, `bankIgazolasMentese_` |
 | Storage | `fajlMentese_`, `utvonal_`, `sorHozzaadasa_` |
 | Reconciliation | `egyeztetes`, `bankEgyeztetes`, `bankParositas_`, `kifizetesAllapot_` |
 | Dashboard and sheet layout | `osszesito`, `kimutatasAdatok_`, `formazas_` |
@@ -84,8 +86,21 @@ or suspicious is the file sent to Gemini with a strict JSON schema. A monthly co
 at 50 calls. Electronically generated PDFs and invoices from invoicing software are never sent to Gemini,
 because plain parsing reads them exactly.
 
+**Scanned batches are split, not guessed.** A scan longer than 6 pages that contains only images is treated
+as a batch. Gemini returns the first and last page of each document, and the answer is only used if the ranges cover
+every page exactly once, with no gaps or overlaps. The robot then cuts the PDF with pdf-lib and puts the parts back
+into the Drive inbox, where the next hourly run reads them one by one like any uploaded file. pdf-lib is loaded from
+this repository and checked against a fixed SHA-256 before it runs. If anything is unclear, the file is set aside and
+the owner gets an email.
+
+**Photos of one invoice become one document.** Photos from the same company with the same invoice number, or uploaded
+within 15 minutes from the same issuer, are read together in one Gemini call. Gemini also returns the page number on
+each photo, so the PDF is built in the right order. If a date looks wrong (missing, or a year that does not fit the
+upload), Gemini is asked once more, only about the dates.
+
 **Never guess on money.** Bank matching runs in two rounds:
-1. the invoice number appears in the transfer reference,
+1. the invoice number appears in the transfer reference; if it is a proforma number, the advance or final invoice
+   issued for that proforma (same partner, same amount, closest date) is used,
 2. the amount matches exactly and there is only one candidate invoice in the period.
 
 When several transfers point to the same invoice, they are added up and compared with the total
@@ -129,6 +144,10 @@ formulas, rules and charts. Run everything with `npm test`.
 | `driveFeltoltottek` | processes PDFs and phone photos dropped into Drive |
 | `szamlaOlvasas_` | reads an invoice: OCR first, Gemini if needed |
 | `pdfAdatok_` | pattern-based parser for invoice text |
+| `nemSzamlaIrat_` | recognises contracts, completion certificates and quotes, which are not saved as invoices |
+| `fotoSzamlaMentese_` | reads the photos of one invoice together and joins them into one PDF |
+| `kotegKezelese_`, `pdfSzetvagasa_` | splits a scanned batch into one PDF per document |
+| `bankIgazolas_` | reads a payment confirmation printed from the netbank |
 | `cegFelismerese_` | decides which company a document belongs to |
 | `egyeztetes` | matches NAV rows with PDFs, sets OK / MISSING PDF |
 | `bankEgyeztetes`, `bankParositas_` | imports bank transactions and matches them to invoices |

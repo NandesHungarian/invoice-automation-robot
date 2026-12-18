@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const dir = fileURLToPath(new URL('.', import.meta.url));
@@ -356,7 +357,7 @@ console.log('Minden teszt rendben.');
   assert.equal(p[0].mod, 'összeg');
   assert.match(p[0].megjegyzes, /^ellenőrizd: a közleményben „2525H0620” áll/);
   assert.equal(ctx.masHivatkozas_('GABONA VEVO Kft E-CMPB-14', 'E-CMPB-2026-14'), '');
-  assert.equal(ctx.masHivatkozas_('66427047', '66427047'), '');
+  assert.equal(ctx.masHivatkozas_('55500011', '55500011'), '');
   const a = ctx.osszesitoAdatok_([
     { 'Cég': 'H', 'Irány': 'Bejövő', 'Pénznem': 'HUF', 'Teljesítés': '2026-10-20', 'Fizetési határidő': '2026-11-20', 'Bruttó': 849250,
       'Partner': 'Magbolt', 'Számlaszám': '2626H2375', 'Fizetési mód': 'átutalás', 'Fizetve': '2026-11-20 ? (a közleményben „2525H0620” áll)' },
@@ -489,4 +490,222 @@ assert.equal(ctx.vesszoCsere_('=IF(A1>1,"a, b",COUNTA(B1,C1))'), '=IF(A1>1;"a, b
   assert.equal(ctx.geminiKeres_('QUJD', true, 'image/heic').contents[0].parts[0].inlineData.mimeType, 'image/heic');
   assert.equal(ctx.geminiKeres_('QUJD', true).contents[0].parts[0].inlineData.mimeType, 'application/pdf');
   console.log('Fotós számla teszt rendben.');
+}
+
+{
+  // Több fotóból álló számla: csoportosítás, összevonás, gyanús dátum, PDF-oldalak
+  const ma = '2026-12-08';
+  assert.equal(ctx.gyanusDatum_('2026-11-17', ma), false);
+  assert.equal(ctx.gyanusDatum_('2025-10-08', ma), false, 'tavalyi papírszámla még rendben');
+  assert.equal(ctx.gyanusDatum_('2022-11-17', ma), true, 'rosszul olvasott évszám');
+  assert.equal(ctx.gyanusDatum_('', ma), true, 'hiányzó dátum');
+  assert.equal(ctx.gyanusDatum_('2026-12-10', ma), false, 'két nap eltérés belefér');
+  assert.equal(ctx.gyanusDatum_('2027-01-15', ma), true, 'jövőbeli kiállítás');
+
+  const t0 = Date.UTC(2026, 11, 8, 10, 7, 50);
+  const foto = (nev, perc, adat, ceg = 'Company B Kft.') => ({ nev, letrehozva: t0 + perc * 60000, cegNev: ceg, adat });
+  const minta = { kiallito: 'Minta Autó Kft.', adoszam: '99999901-2-44', szamlaszam: '55500011' };
+  const cs = ctx.fotoCsoportok_([
+    foto('IMG-9438.heic', 0, { szamlaszam: 'A10000001/2000/00001', adoszam: '99999902-2-44' }),
+    foto('IMG-9437.heic', 0.2, Object.assign({}, minta, { kelt: '2022-11-17', brutto: 150000 })),
+    foto('IMG-9435.heic', 0.05, Object.assign({}, minta, { kelt: '2026-11-17', brutto: 250000 })),
+    foto('IMG-9436.heic', 0.1, Object.assign({}, minta, { szamlaszam: '5550 0011', kelt: '2022-11-17', brutto: 214627.1 })),
+    foto('IMG-9439.heic', 0.15, { szamlaszam: '30000001/2026/000001', adoszam: '99999903-2-07' }),
+    foto('IMG-9440.heic', 0.3, { szamlaszam: '', adoszam: '99999901-2-44', brutto: 1000 }),       // számla nélküli oldal, ugyanattól
+    foto('IMG-9441.heic', 30, { szamlaszam: '', adoszam: '99999901-2-44' }),                      // fél órával később: külön
+    foto('IMG-9442.heic', 0.4, { szamlaszam: '55500011', adoszam: '99999901-2-44' }, 'Company A'), // másik cég: külön
+  ]);
+  const nevek = JSON.parse(JSON.stringify(cs.map(c => c.map(o => o.nev).join(','))));
+  assert.deepEqual(nevek, ['IMG-9438.heic', 'IMG-9435.heic,IMG-9436.heic,IMG-9437.heic,IMG-9440.heic',
+                           'IMG-9439.heic', 'IMG-9442.heic', 'IMG-9441.heic']);
+
+  const egy = ctx.fotoAdatokOsszevonasa_(cs[1].map(o => o.adat), ma);
+  assert.equal(egy.kelt, '2026-11-17', 'a nem gyanús dátum nyer');
+  assert.equal(egy.brutto, 250000, 'a legnagyobb összeg a bruttó végösszeg');
+  assert.equal(egy.szamlaszam, '55500011');
+  assert.equal(egy.kiallito, 'Minta Autó Kft.');
+  assert.equal(ctx.fotoAdatokOsszevonasa_([{ brutto: -5000 }, { brutto: -12000 }], ma).brutto, -12000, 'jóváírás');
+
+  const keres = ctx.geminiKeres_([{ mime: 'image/heic', data: 'QQ==' }, { mime: 'image/heic', data: 'Qg==' }], true, null,
+                                 vm.runInContext('AI_DATUM_UTASITAS', ctx), vm.runInContext('AI_DATUM_MEZOK', ctx));
+  const reszek = keres.contents[0].parts;
+  assert.equal(reszek.length, 3, 'két kép + utasítás');
+  assert.equal(reszek[1].inlineData.data, 'Qg==');
+  assert.match(reszek[2].text, /kelt, telj, fizh\.$/);
+  assert.equal(Object.keys(keres.generationConfig.responseSchema.properties).join(), 'kelt,telj,fizh');
+  assert.equal(ctx.aiSema_().properties.brutto.type, 'NUMBER', 'a teljes séma változatlan');
+  assert.match(reszek[2].text, /^Ez egy számla fotója/, 'a célzott dátum-utasítás megy');
+
+  // Képméret a fájl fejlécéből
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452000003c000000500', 'hex');   // 960×1280
+  assert.deepEqual({ ...ctx.kepMeret_(Array.from(png, b => (b > 127 ? b - 256 : b))) }, { w: 960, h: 1280 }, 'Apps Script előjeles bájtjai');
+  const jpg = Buffer.from('ffd8ffe000104a46494600010100000100010000ffc0001108096006c003012200021101031101', 'hex'); // 1728×2400
+  assert.deepEqual({ ...ctx.kepMeret_(Array.from(jpg)) }, { w: 1728, h: 2400 });
+  assert.equal(ctx.kepMeret_(Array.from(Buffer.from('nem kép'))), null);
+
+  const html = ctx.fotoPdfHtml_([{ mime: 'image/jpeg', data: 'AAA', w: 1728, h: 2400 }, { mime: 'image/jpeg', data: 'BBB', w: 2400, h: 1728 }]);
+  assert.equal((html.match(/<img /g) || []).length, 2);
+  assert.equal((html.match(/page-break-after:always/g) || []).length, 1, 'az utolsó oldal után nincs üres lap');
+  assert.match(html, /width:180mm;height:250mm/, 'álló kép a lap magasságáig');
+  assert.match(html, /width:180mm;height:130mm/, 'fekvő kép a lap szélességéig');
+  // hátulról fotózott számla (IMG-9435 = 3. oldal)
+  assert.equal(JSON.stringify(ctx.oldalSorrend_(3, [3, 2, 1])), '[2,1,0]');
+  assert.equal(JSON.stringify(ctx.oldalSorrend_(3, [2, 3, 1])), '[2,0,1]');
+  assert.equal(ctx.oldalSorrend_(3, [1, 2, 3]), null, 'már jó sorrend');
+  assert.equal(ctx.oldalSorrend_(3, [3, 0, 1]), null, 'egy képről nem derül ki');
+  assert.equal(ctx.oldalSorrend_(3, [1, 1, 2]), null, 'ismétlődik');
+  assert.equal(ctx.oldalSorrend_(3, [2, 1]), null, 'nem minden képre van');
+  assert.equal(ctx.aiSema_(['oldalszamok']).properties.oldalszamok.type, 'ARRAY');
+  assert.equal(ctx.aiAdatok_({ oldalszamok: [3, 2, 1] }).oldalszamok.join(), '3,2,1');
+  console.log('Több fotós számla teszt rendben.');
+}
+
+{
+  // Banki igazolás (MBH „Online Számlatörténet”) — kitalált adatokkal
+  const egySor = `                                    Online Számlatörténet
+ Ügyfél: 12345678 MINTA CÉG KFT                            Nyomtatás időpontja: 2026.12.08. 14:49:20
+Megbízó neve                                                                            MINTA CÉG KFT
+Címzett neve                                                                             PÉLDA Kft
+Ellenszámla száma                                                  HU00 1111 2222 3333 4444 5555 6666
+Közlemény                                                                                  D-PELDA-259
+Könyvelés dátuma                                                                              2026.05.28.
+Tranzakcióazonosító                                                                   111AAAA22222333
+Terhelés összege                                                                      -9 000 000,00 HUF
+Értéknap                                                                                      2026.05.28.`;
+  const ig = ctx.bankIgazolas_(egySor);
+  assert.equal(JSON.stringify(ig), JSON.stringify({ datum: '2026-05-28', osszeg: -9000000, kozlemeny: 'D-PELDA-259',
+    partner: 'PÉLDA Kft', ugyfel: '12345678 MINTA CÉG KFT', tranzakcio: '111AAAA22222333',
+    partnerSzamla: 'HU00 1111 2222 3333 4444 5555 6666', hianyos: false }));
+  // címke és érték egymás alatt
+  const alatta = 'Online Számlatörténet\nÜgyfél: 12345678 MINTA CÉG KFT\nJóváírás összege\n1.234.500,00 HUF\nMegbízó neve\nVEVŐ Bt\n' +
+                 'Közlemény\nSZ-2026-12\nKönyvelés dátuma\n2026.06.02.';
+  const j = ctx.bankIgazolas_(alatta);
+  assert.equal(j.osszeg, 1234500, 'jóváírás pozitív, ezres pont');
+  assert.equal(j.partner, 'VEVŐ Bt');
+  assert.equal(j.kozlemeny, 'SZ-2026-12');
+  assert.equal(j.datum, '2026-06-02');
+  // oszloponként tördelt szöveg: a címke után címke jön → hiányos, a Gemini olvas
+  const oszlopos = 'Online Számlatörténet\nKözlemény\nEsedékesség napja\nKönyvelés dátuma\nTranzakcióazonosító\n' +
+                   'Címzett neve\nEllenszámla száma\nTerhelés összege\n-1 234 500,00 HUF';
+  assert.equal(ctx.bankIgazolas_(oszlopos).hianyos, true);
+  assert.equal(ctx.bankIgazolas_(oszlopos).kozlemeny, '', 'címkét nem vesz értéknek');
+  assert.equal(ctx.bankIgazolas_('SZÁMLA MGKR-2026-224 Összesen: 1 234 500 Ft'), null);
+  assert.equal(ctx.aiBankAdatok_({ datum: '2026-10-05', osszeg: -15000000, kozlemeny: 'D-X-300', partner: 'P' }).hianyos, false);
+  assert.equal(ctx.aiBankAdatok_({ datum: '', osszeg: '-15 000 000', kozlemeny: '' }).hianyos, true);
+  assert.equal(ctx.aiBankAdatok_({ datum: '2026-10-05', osszeg: '-15 000 000' }).osszeg, -15000000);
+  assert.equal(ctx.aiBankAdatok_({ datum: '2026.11.09.', osszeg: -1234500, kozlemeny: 'X' }).datum, '2026-11-09', 'pontozott dátum');
+  assert.equal(ctx.aiSema_(vm.runInContext('AI_BANK_MEZOK', ctx)).properties.osszeg.type, 'NUMBER');
+  // az igazolás-sor másodlagos: a kivonat időszakában a kivonat sora marad
+  const bf = (n) => vm.runInContext('BANK_OSZLOPOK', ctx).indexOf(n);
+  const sor = (datum, osszeg, kulcs) => { const r = []; r[bf('Cég')] = 'A'; r[bf('Dátum')] = datum; r[bf('Összeg')] = osszeg; r[bf('Banki díj')] = 0; r[bf('Kulcs')] = kulcs; return r; };
+  const dupla = ctx.bankDuplikatumok_([sor('2026-10-01', -5, 'k1'), sor('2026-11-30', -5, 'k2'), sor('2026-10-05', -15000000, 'igazolas:x'),
+                                        sor('2026-05-28', -9000000, 'igazolas:y')].map(r => ctx.bankDuplaSor_(r, bf)));
+  assert.equal(JSON.stringify(dupla), '[2]', 'a kivonat időszakán belüli igazolás kiesik, a májusi marad');
+  console.log('Banki igazolás teszt rendben.');
+}
+
+{
+  // Díjbekérő → előlegszámla; államkincstári számlára utalt díj
+  const szamlak = [
+    { irany: 'Bejövő', szamlaszam: 'D-PELDA-300', brutto: 15000000, tipus: 'D', partner: 'PÉLDA Kft.', kelt: '2026-10-01', fizh: '2026-10-04' },
+    { irany: 'Bejövő', szamlaszam: 'PELDA-2026-530', brutto: 15000000, tipus: 'ES', partner: 'PÉLDA Kft.', kelt: '2026-10-06', fizh: '2026-10-05' },
+    { irany: 'Bejövő', szamlaszam: 'PELDA-2026-210', brutto: 9000000, tipus: 'SZ', partner: 'PÉLDA Kft.', kelt: '2026-05-28', fizh: '2026-05-28' },
+    { irany: 'Bejövő', szamlaszam: 'HIV26-0001', brutto: 55000, tipus: 'SZ', partner: 'Állami Nonprofit Kft.', kelt: '2026-11-10', fizh: '2026-11-09' },
+    { irany: 'Bejövő', szamlaszam: 'ADO-1', brutto: 50000, tipus: 'SZ', partner: 'Valaki Kft.', kelt: '2026-11-01', fizh: '2026-11-15' },
+    { irany: 'Bejövő', szamlaszam: '111AAAA22222', brutto: -15000000, tipus: 'egyeb', partner: 'PÉLDA Kft.', kelt: '', fizh: '' },  // számlának vett igazolás
+  ];
+  const p = ctx.bankParositas_([
+    { datum: '2026-10-05', osszeg: -15000000, kozlemeny: 'D-PELDA-300', kategoria: '', partner: 'PÉLDA Kft' },
+    { datum: '2026-05-28', osszeg: -9000000, kozlemeny: 'D-PELDA-259', kategoria: '', partner: 'PÉLDA Kft' },
+    { datum: '2026-11-09', osszeg: -55000, kozlemeny: 'IPA000/111', kategoria: 'adó / járulék / támogatás', partner: 'ÁLLAMI NONPROFIT KFT' },
+    { datum: '2026-11-10', osszeg: -50000, kozlemeny: 'ADÓ', kategoria: 'adó / járulék / támogatás', partner: 'NAV' },
+  ], szamlak);
+  assert.equal(p[0].szamlak.join(), '1', 'a díjbekérőre utalt összeg az előlegszámlát fizeti');
+  assert.equal(p[0].mod, 'díjbekérő');
+  assert.equal(p[0].megjegyzes, 'díjbekérő: D-PELDA-300');
+  assert.equal(ctx.kifizetesAllapot_([{ datum: '2026-10-05', osszeg: 15000000, megjegyzes: p[0].megjegyzes }]).allapot, 'kifizetve');
+  assert.equal(p[1].szamlak.join(), '2', 'ismeretlen díjbekérő: összeg alapján, azonos partner');
+  assert.equal(ctx.kifizetesAllapot_([{ datum: '2026-05-28', osszeg: 9000000, megjegyzes: p[1].megjegyzes }]).allapot, 'kifizetve');
+  assert.equal(p[2].szamlak.join(), '3', 'államkincstári számlára fizetett díj, a partner egyezik');
+  assert.equal(p[3].szamlak.length, 0, 'adófizetés nem párosul más partner számlájához');
+  assert.equal(p[3].megjegyzes, '');
+  console.log('Díjbekérő-lánc teszt rendben.');
+}
+
+// ── Nem-számla iratok és kötegben szkennelt PDF szétvágása ──
+{
+  // Nem számla: szerződés, teljesítésigazolás (szintetikus adatok)
+  assert.equal(ctx.nemSzamlaIrat_({ kelt: '2025-04-15', brutto: 1500000, tipus: 'egyeb' }, 'Megbízási szerződés\n...'), true);
+  assert.equal(ctx.nemSzamlaIrat_({ kelt: '2026-11-03', tipus: '' }, 'Minta Kft.\nTELJESÍTÉS IGAZOLÁS\nMegrendelő:'), true, 'cím alapján is');
+  assert.equal(ctx.nemSzamlaIrat_({ kelt: '2026-11-03', tipus: '' }, 'Árajánlat\nTétel'), true);
+  assert.equal(ctx.nemSzamlaIrat_({}, ''), true, 'se számlaszám, se kelt');
+  assert.equal(ctx.nemSzamlaIrat_({ szamlaszam: 'ABC-2026-1', kelt: '2026-11-03', tipus: 'egyeb' }, 'Szerződés'), false, 'számlaszám van');
+  assert.equal(ctx.nemSzamlaIrat_({ kelt: '2026-11-03', tipus: 'szamla' }, 'Számla\nA teljesítésigazolás alapján'), false);
+  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Gmail', 'Típus': 'egyeb', 'Számlaszám': '' }), true);
+  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Drive', 'Típus': 'egyeb', 'Számlaszám': '', 'Kézzel rendezve': true }), false, 'kézi');
+  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'NAV (számlázz.hu)', 'Típus': 'egyeb', 'Számlaszám': '' }), false);
+  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Gmail', 'Típus': 'egyeb', 'Számlaszám': 'X-1' }), false);
+  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Gmail', 'Típus': '', 'Számlaszám': '' }), false);
+
+  // Dokumentumhatárok
+  const d = (tol, ig) => ({ tol, ig, tipus: 'szamla', megnevezes: 'x' });
+  assert.equal(JSON.stringify(ctx.kotegReszek_(5, [d(3, 5), d(1, 2)]).map(r => [r.tol, r.ig])), '[[1,2],[3,5]]', 'sorba rendezi');
+  assert.equal(ctx.kotegReszek_(5, [d(1, 2), d(4, 5)]), null, 'hézag');
+  assert.equal(ctx.kotegReszek_(5, [d(1, 3), d(3, 5)]), null, 'átfedés');
+  assert.equal(ctx.kotegReszek_(5, [d(1, 2), d(3, 4)]), null, 'az utolsó oldal kimaradt');
+  assert.equal(ctx.kotegReszek_(5, [d(1, 2), d(3, 6)]), null, 'túl sok oldal');
+  assert.equal(ctx.kotegReszek_(5, [d(1, 2.5), d(3, 5)]), null, 'nem egész');
+  assert.equal(ctx.kotegReszek_(5, []), null);
+  assert.equal(ctx.kotegReszek_(5, [d(1, 5)]).length, 1, 'egyetlen dokumentum');
+  assert.equal(ctx.kotegDarabNev_('Beolvasás', { tol: 3, ig: 4 }), 'Beolvasás (03-04. oldal).pdf');
+  assert.equal(ctx.kotegDarabNev_('Beolvasás', { tol: 12, ig: 12 }), 'Beolvasás (12. oldal).pdf');
+  const sema = ctx.aiSema_(vm.runInContext('AI_KOTEG_MEZOK', ctx));
+  assert.equal(sema.properties.dokumentumok.type, 'ARRAY');
+  assert.equal(sema.properties.dokumentumok.items.properties.tol.type, 'NUMBER');
+  assert.ok(sema.properties.dokumentumok.items.properties.tipus.enum.includes('bankigazolas'));
+
+  // Szétvágás a pdf-lib-bel, Apps Script-szerű környezetben (nincs setTimeout, előjeles bájtok)
+  assert.equal(typeof ctx.setTimeout, 'undefined');
+  const libBajtok = fs.readFileSync(dir + 'apps-script/pdf-lib.min.js');
+  const sajat = {};
+  new Function(libBajtok.toString('utf8')).call(sajat);
+  const minta = await sajat.PDFLib.PDFDocument.create();
+  for (let i = 1; i <= 7; i++) minta.addPage([200 + i, 300]);   // az oldalszélesség jelöli az oldalt
+  const mintaBajtok = await minta.save();
+  const elojeles = (buf) => Array.from(buf, b => (b > 127 ? b - 256 : b));
+  const blobbol = (bytes, mime, nev) => {
+    let n = nev;
+    return { getBytes: () => bytes, getName: () => n, setName(x) { n = x; return this; }, getContentType: () => mime,
+             getDataAsString: () => Buffer.from(bytes.map(b => b & 255)).toString('utf8') };
+  };
+  ctx.Utilities = {
+    newBlob: (bytes, mime, nev) => blobbol(bytes, mime, nev),
+    computeDigest: (alg, bytes) => elojeles(crypto.createHash('sha256').update(Buffer.from(bytes.map(b => b & 255))).digest()),
+    DigestAlgorithm: { SHA_256: 'SHA_256' },
+  };
+  let keres;
+  ctx.UrlFetchApp = { fetch: (url, opt) => { keres = { url, opt }; return { getResponseCode: () => 200, getContent: () => elojeles(libBajtok) }; } };
+  ctx.PropertiesService = { getScriptProperties: () => ({ getProperty: (k) => (k === 'GITHUB_TOKEN' ? 'tok' : null) }) };
+  const darabok = await ctx.pdfSzetvagasa_(blobbol(elojeles(mintaBajtok), 'application/pdf', 'k.pdf'),
+    [{ tol: 1, ig: 2 }, { tol: 3, ig: 3 }, { tol: 4, ig: 7 }]);
+  assert.match(keres.url, /contents\/apps-script\/pdf-lib\.min\.js\?ref=main$/);
+  assert.equal(keres.opt.headers.Authorization, 'Bearer tok');
+  assert.equal(darabok.length, 3);
+  const szelessegek = [];
+  for (const db of darabok) {
+    const p = await sajat.PDFLib.PDFDocument.load(new Uint8Array(db.getBytes().map(b => b & 255)));
+    szelessegek.push(p.getPages().map(o => o.getWidth()).join('+'));
+  }
+  assert.deepEqual(szelessegek, ['201+202', '203', '204+205+206+207']);
+  assert.ok(darabok.every(db => Buffer.from(db.getBytes().map(b => b & 255)).indexOf('/ObjStm') === -1),
+    'objektumfolyam nélkül (a szkennelt_ így felismeri)');
+  // rossz ellenőrzőösszeg: nem tölti be
+  vm.runInContext('PDF_LIB_ = null', ctx);
+  ctx.UrlFetchApp = { fetch: () => ({ getResponseCode: () => 200, getContent: () => elojeles(Buffer.from('alert(1)')) }) };
+  assert.throws(() => ctx.pdfLib_(), /ellenőrzőösszege nem egyezik/);
+  assert.equal(ctx.tipusKod_('dijbekero'), 'D', 'e-mailes díjbekérő: ne számítson nyitott számlának');
+  assert.equal(ctx.tipusKod_('elolegszamla'), 'ES');
+  assert.equal(ctx.tipusKod_('szamla'), 'szamla');
+  assert.equal(ctx.tipusKod_(undefined), '');
+  console.log('Köteg-szétvágás és nem-számla teszt rendben.');
 }

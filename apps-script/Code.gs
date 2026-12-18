@@ -230,7 +230,7 @@ function gmailCsatolmanyokMentese() {
   const ota = utolso ? 'after:' + Math.floor(utolso / 1000 - 3600) : 'after:' + KONFIG.KEZDO_DATUM;
   const kihagyott = JSON.parse(props.getProperty('GMAIL_KIHAGYOTT') || '{}');
   Object.keys(kihagyott).forEach(k => { if (most.getTime() - kihagyott[k] > 10 * 86400000) delete kihagyott[k]; });
-  const stat = { level: 0, pdfNelkul: 0, nemCeges: 0, nemSzamla: 0, mentett: 0 };
+  const stat = { level: 0, pdfNelkul: 0, nemCeges: 0, nemSzamla: 0, mentett: 0, igazolas: 0, koteg: 0 };
   // Az Apps Script egy futása legfeljebb 6 perc; előtte megállunk, és a
   // következő futás (az időpont frissítése nélkül) onnan folytatja.
   const kezdet = Date.now();
@@ -261,21 +261,43 @@ function gmailCsatolmanyokMentese() {
         // (pl. többszöri továbbítás) is csak egyszer kerül be.
         const azon = 'pdf:' + md5_(att.getBytes());
         if (kihagyott[azon] || azonMegvan_(azon)) return;
+        // Kötegben szkennelt PDF (sok oldal, benne több számla, igazolás): szétvágjuk,
+        // a részeket a következő futás olvassa be. Az elektronikus (szöveges) hosszú számla marad egyben.
+        const attBlob = att.copyBlob();
+        const oldal = attBlob.getBytes().length > NAGY_PDF_BAJT ? 999 : oldalszam_(attBlob);
+        if (oldal > MAX_SZAMLA_OLDAL && szkennelt_(attBlob)) {
+          const mod = kotegKezelese_(att.copyBlob().setName(att.getName()), oldal, null);
+          if (mod !== 'egy') {
+            if (mod === 'felre') kotegErtesito_([att.getName() + ' (' + msg.getSubject() + ')']);
+            stat.koteg++;
+            kihagyott[azon] = most.getTime();
+            return;
+          }
+        }
 
         let adat = {};
         let pdfCeg = '';
         let hiba = false;
+        let igazolas = null;
+        let szoveg = '';
         try {
           const olvasas = szamlaOlvasas_(att.copyBlob(), cimek + '\n' + msg.getPlainBody());
           adat = olvasas.adat;
+          szoveg = olvasas.szoveg;
           pdfCeg = cegFelismerese_('', olvasas.cegSzoveg, KONFIG.CEG_JELEK);
+          igazolas = olvasas.bankIgazolas || null;
         } catch (err) {
           hiba = true;   // átmeneti hiba lehet: a következő futás újrapróbálja
           Logger.log('PDF-kiolvasás nem sikerült (' + att.getName() + '): ' + err);
         }
-        // Ami nem számla (pl. szerződés, árajánlat a „számla” szóval a levélben):
-        // se számlaszám, se kelt nem olvasható ki belőle.
-        if (!adat.szamlaszam && !adat.kelt) {
+        // Banki igazolás: nem számla — a Bank lapra kerül, és a párosítás kifizetettnek jelöli a számlát.
+        if (igazolas) {
+          if (bankIgazolasMentese_(att.copyBlob(), igazolas, pdfCeg || levelCeg)) stat.igazolas++;
+          kihagyott[azon] = most.getTime();
+          return;
+        }
+        // Ami nem számla (pl. szerződés, teljesítésigazolás, árajánlat a „számla” szóval a levélben).
+        if (nemSzamlaIrat_(adat, szoveg)) {
           stat.nemSzamla++;
           if (!hiba) kihagyott[azon] = most.getTime();
           Logger.log('Nem számlának látszó PDF, nem mentem: ' + att.getName() + ' (' + msg.getSubject() + ')');
@@ -296,7 +318,7 @@ function gmailCsatolmanyokMentese() {
           'Azonosító': azon, 'Cég': cegNev, 'Irány': 'Bejövő', 'Kelt': adat.kelt || '', 'Teljesítés': adat.telj || '',
           'Fizetési határidő': adat.fizh || '', 'Partner': partner, 'Partner adószám': adat.adoszam || '',
           'Számlaszám': adat.szamlaszam || '', 'Bruttó': adat.brutto || '', 'Pénznem': adat.penznem || '', 'PDF': url,
-          'Forrás': 'Gmail', 'Típus': adat.tipus || '', 'Fizetési mód': adat.fizmod || '',
+          'Forrás': 'Gmail', 'Típus': tipusKod_(adat.tipus), 'Fizetési mód': adat.fizmod || '',
           'Rögzítve': new Date(),
         }) || true, 30000);
         if (!beirva) { felbeszakadt = true; return; }
@@ -310,7 +332,7 @@ function gmailCsatolmanyokMentese() {
   props.setProperty('GMAIL_KIHAGYOTT', JSON.stringify(kihagyott));
   Logger.log('Átnézett számlás levelek: ' + stat.level + ', PDF nélkül: ' + stat.pdfNelkul +
              ', nem céges / nem egyértelmű: ' + stat.nemCeges + ', nem számla: ' + stat.nemSzamla +
-             ', mentett PDF: ' + stat.mentett);
+             ', mentett PDF: ' + stat.mentett + ', banki igazolás: ' + stat.igazolas + ', köteg: ' + stat.koteg);
   if (felbeszakadt) {
     Logger.log('Időkorlát közel: megálltam, a következő futás folytatja (egyeztetés is akkor).');
     return;
@@ -427,7 +449,7 @@ function driveFeltoltottekFeldolgozasa_(kezdet) {
   // Amit egyszer már átnéztünk, de nem tudtunk elmozdítani (pl. más tulajdona),
   // azt soha többé nem olvassuk be újra.
   const kesz = JSON.parse(props.getProperty('DRIVE_KESZ') || '{}');
-  const stat = { mentett: 0, nemSzamla: 0, nemCeges: 0, marMegvan: 0, fotoVar: 0, kotegek: [] };
+  const stat = { mentett: 0, nemSzamla: 0, nemCeges: 0, marMegvan: 0, fotoVar: 0, igazolas: 0, szetvagott: 0, kotegek: [] };
   const ma = Utilities.formatDate(new Date(), 'Europe/Budapest', 'yyyy-MM-dd');
   // Áthelyezés; ha nem megy (a fájl másé), megjegyezzük, hogy kész.
   const athelyez = (f, mappa) => {
@@ -444,19 +466,28 @@ function driveFeltoltottekFeldolgozasa_(kezdet) {
     fajlok.push(f);
   }
   fajlok.sort((a, b) => a.getSize() - b.getSize());
+  // A kiolvasott fotók: a ciklus után számlánként csoportosítjuk (egy számla több fotón).
+  const fotok = [];
 
   for (const f of fajlok) {
     if (Date.now() - kezdet > IDOKORLAT_MS) { Logger.log('Időkorlát közel: a többit a következő futás veszi.'); break; }
     // Kötegben szkennelt (sok oldalas) PDF: nem olvassuk be egyben, hanem a
     // _Beolvasott/várakozik mappába tesszük, és szólunk, hogy szét kell vágni.
-    // Telefonnal fotózott számla (JPG/PNG/HEIC): egy kép = egy számla, nincs oldalszám.
+    // Telefonnal fotózott számla (JPG/PNG/HEIC): egy kép = egy oldal; a több oldalas
+    // számla fotóit a ciklus után fűzzük össze.
     const kep = kepTipus_(f.getMimeType(), f.getName());
     const oldal = kep ? 1 : f.getSize() > NAGY_PDF_BAJT ? 999 : oldalszam_(f.getBlob());
     if (oldal > MAX_SZAMLA_OLDAL) {
-      athelyez(f, utvonal_(gyoker, ['_Beolvasott', 'várakozik']));
-      kesz[f.getId()] = true;
-      stat.kotegek.push(f.getName() + (oldal === 999 ? ' (nagy fájl)' : ' (' + oldal + ' oldal)'));
-      continue;
+      // Szkennelt köteg: szétvágjuk (a részek a Számlák mappába kerülnek, a következő futás olvassa őket).
+      const mod = szkennelt_(f.getBlob()) ? kotegKezelese_(f.getBlob().setName(f.getName()), oldal, f) : 'felre';
+      if (mod === 'vagas') { kesz[f.getId()] = true; stat.szetvagott++; continue; }
+      if (mod === 'felre') {
+        athelyez(f, utvonal_(gyoker, ['_Beolvasott', 'várakozik']));
+        kesz[f.getId()] = true;
+        stat.kotegek.push(f.getName() + (oldal === 999 ? ' (nagy fájl)' : ' (' + oldal + ' oldal)'));
+        continue;
+      }
+      // 'egy': egyetlen hosszú dokumentum, egyben olvassuk
     }
     const blob = f.getBlob();
     const azon = (kep ? 'kep:' : 'pdf:') + md5_(blob.getBytes());
@@ -473,6 +504,13 @@ function driveFeltoltottekFeldolgozasa_(kezdet) {
       continue;
     }
     const adat = olvasas.adat;
+    if (olvasas.bankIgazolas) {
+      const igCeg = cegFelismerese_('', olvasas.cegSzoveg, KONFIG.CEG_JELEK);
+      if (bankIgazolasMentese_(blob, olvasas.bankIgazolas, igCeg, f)) stat.igazolas++;
+      else athelyez(f, utvonal_(gyoker, ['_Nem számla']));
+      kesz[f.getId()] = true;
+      continue;
+    }
     // Fotót csak a Gemini tud megbízhatóan olvasni. Ha nem jutott el hozzá (nincs
     // kulcs, elfogyott a havi keret, hiba), a fotó a helyén marad, és a következő
     // futás újra megpróbálja — nem tesszük a „_Nem számla” mappába.
@@ -484,7 +522,7 @@ function driveFeltoltottekFeldolgozasa_(kezdet) {
     // Bekérő levél, összesítő, egyenlegközlő: számlaszámra hivatkozik, de nem számla.
     const nemSzamlaLevel = /bekérő\s*levél|egyenlegközlő|fizetési\s*emlékeztető|folyószámla-?\s*kivonat|^\s*összesítő/im
       .test(String(olvasas.szoveg || '').slice(0, 3000));
-    if (nemSzamlaLevel || (!adat.szamlaszam && !adat.kelt)) {
+    if (nemSzamlaLevel || nemSzamlaIrat_(adat, olvasas.szoveg)) {
       stat.nemSzamla++;
       athelyez(f, utvonal_(gyoker, ['_Nem számla']));
       Logger.log('Nem számlának látszik, a _Nem számla mappába tettem: ' + f.getName());
@@ -496,6 +534,11 @@ function driveFeltoltottekFeldolgozasa_(kezdet) {
       stat.nemCeges++;
       kesz[f.getId()] = true;   // a helyén marad, de nem olvassuk újra minden órában
       Logger.log('Nem ismerem fel, melyik cégé, a helyén hagytam: ' + f.getName());
+      continue;
+    }
+    if (kep) {
+      fotok.push({ fajl: f, blob: blob, mime: kep, azon: azon, adat: adat, cegNev: cegNev, cegMappa: cegMappa,
+                   nev: f.getName(), letrehozva: f.getDateCreated().getTime() });
       continue;
     }
     const sheet = lap_(cegNev);
@@ -518,7 +561,7 @@ function driveFeltoltottekFeldolgozasa_(kezdet) {
       'Azonosító': azon, 'Cég': cegNev, 'Irány': 'Bejövő', 'Kelt': adat.kelt || '', 'Teljesítés': adat.telj || '',
       'Fizetési határidő': adat.fizh || '', 'Partner': partner, 'Partner adószám': adat.adoszam || '',
       'Számlaszám': adat.szamlaszam || '', 'Bruttó': adat.brutto || '', 'Pénznem': adat.penznem || '',
-      'PDF': pdf.getUrl(), 'Forrás': 'Drive', 'Típus': adat.tipus || '', 'Fizetési mód': adat.fizmod || '',
+      'PDF': pdf.getUrl(), 'Forrás': 'Drive', 'Típus': tipusKod_(adat.tipus), 'Fizetési mód': adat.fizmod || '',
       'Rögzítve': new Date(),
     }) || true, 30000);
     if (!beirva) { Logger.log('Nem írhattam a táblázatba: ' + f.getName()); continue; }
@@ -526,20 +569,294 @@ function driveFeltoltottekFeldolgozasa_(kezdet) {
     if (azonKeszlet_) azonKeszlet_[azon] = true;
     stat.mentett++;
   }
+
+  // Fotók: ugyanannak a számlának minden oldala egy sor és egy PDF.
+  for (const csoport of fotoCsoportok_(fotok)) {
+    try {
+      if (fotoSzamlaMentese_(csoport, gyoker, ma, kesz)) stat.mentett++;
+    } catch (err) {
+      Logger.log('Fotós számla mentése nem sikerült (' + csoport.map(o => o.nev).join(', ') + '): ' + err);
+    }
+  }
   props.setProperty('DRIVE_KESZ', JSON.stringify(kesz));
   Logger.log('Drive-ba feltett PDF-ek – felvéve: ' + stat.mentett + ', nem számla: ' + stat.nemSzamla +
              ', cég nem egyértelmű: ' + stat.nemCeges + ', már a naplóban volt: ' + stat.marMegvan +
-             ', kötegben szkennelt: ' + stat.kotegek.length + ', fotó vár olvasásra: ' + stat.fotoVar);
-  if (stat.kotegek.length) {
-    try {
-      GmailApp.sendEmail(KONFIG.SAJAT_CIMEK[0], 'Számla-robot: kötegben szkennelt PDF vár szétvágásra',
-        'Ezek több számlát tartalmaznak egy fájlban, ezért nem olvastam be őket:\n\n' + stat.kotegek.join('\n') +
-        '\n\nA Számlák/_Beolvasott/várakozik mappában vannak. Legközelebb számlánként egy fájlba érdemes szkennelni.');
-    } catch (err) {
-      Logger.log('Értesítő e-mail nem ment ki: ' + err);
+             ', szétvágott köteg: ' + stat.szetvagott + ', félretett köteg: ' + stat.kotegek.length +
+             ', fotó vár olvasásra: ' + stat.fotoVar + ', banki igazolás: ' + stat.igazolas);
+  if (stat.kotegek.length) kotegErtesito_(stat.kotegek);
+  return stat.mentett;
+}
+
+/** Levél arról, hogy egy kötegben szkennelt PDF-et nem tudtam szétvágni (kézzel kell). */
+function kotegErtesito_(lista) {
+  try {
+    GmailApp.sendEmail(KONFIG.SAJAT_CIMEK[0], 'Számla-robot: kötegben szkennelt PDF vár szétvágásra',
+      'Ezek több dokumentumot tartalmaznak egy fájlban, és nem sikerült szétvágnom őket, ezért nem olvastam be:\n\n' +
+      lista.join('\n') + '\n\nA Számlák/_Beolvasott/várakozik mappában vannak. Ha szétvágod őket (dokumentumonként ' +
+      'egy PDF), és a darabokat a Számlák mappába teszed, a robot beolvassa őket.');
+  } catch (err) {
+    Logger.log('Értesítő e-mail nem ment ki: ' + err);
+  }
+}
+
+// ── Kötegben szkennelt PDF szétvágása ────────────────────────────────────
+
+/**
+ * Sok oldalas szkennelt PDF (pl. a könyvelőnek egyben beszkennelt számlák és
+ * banki igazolások). A Gemini megmondja, melyik oldaltól meddig tart egy-egy
+ * dokumentum; a robot szétvágja, a darabokat a Számlák mappába teszi, és a
+ * következő óránkénti futás úgy olvassa be őket, mintha kézzel tették volna fel.
+ * Az eredeti a Számlák/_Beolvasott/kötegek mappába kerül.
+ * Visszaad: 'egy' (egyetlen dokumentum, egyben olvasható), 'vagas' (a vágás
+ * elindult), 'felre' (nem sikerült; a hívó teszi félre és szól).
+ * f: a Drive-on lévő eredeti (ezt helyezzük át), vagy null (e-mail: másolatot mentünk).
+ */
+function kotegKezelese_(blob, oldal, f) {
+  const nev = blob.getName();
+  const reszek = oldal === 999 ? null : kotegReszei_(blob, oldal);
+  if (!reszek) {
+    if (!f) fajlMentese_(utvonal_(gyoker_(), ['_Beolvasott', 'várakozik']), blob);
+    return 'felre';
+  }
+  if (reszek.length === 1) return 'egy';
+  const gyoker = gyoker_();
+  const archiv = utvonal_(gyoker, ['_Beolvasott', 'kötegek']);
+  let eredeti = f;
+  if (f) { try { f.moveTo(archiv); } catch (err) { /* másé: a helyén marad, a DRIVE_KESZ jelzi, hogy kész */ } }
+  else eredeti = fajlMentese_(archiv, blob);
+  Logger.log('Kötegben szkennelt PDF (' + oldal + ' oldal): ' + nev + ' → ' + reszek.length + ' dokumentum: ' +
+             reszek.map(r => r.tol + '–' + r.ig + '. oldal ' + r.megnevezes).join('; '));
+  const alap = nev.replace(/\.pdf$/i, '');
+  // A pdf-lib aszinkron: a darabok a futás végén készülnek el, a következő futás olvassa be őket.
+  pdfSzetvagasa_(blob, reszek).then(darabok => {
+    darabok.forEach((d, i) => fajlMentese_(gyoker, d.setName(kotegDarabNev_(alap, reszek[i]))));
+    Logger.log('Köteg szétvágva: ' + nev + ' → ' + darabok.length + ' PDF a Számlák mappában (a következő futás olvassa be).');
+  }).catch(err => {
+    Logger.log('Köteg szétvágása nem sikerült (' + nev + '): ' + err);
+    try { eredeti.moveTo(utvonal_(gyoker, ['_Beolvasott', 'várakozik'])); } catch (e) { /* marad a kötegek mappában */ }
+    kotegErtesito_([nev + ' (' + oldal + ' oldal)']);
+  });
+  return 'vagas';
+}
+
+/** A darab fájlneve, pl. „Beolvasás (03-04. oldal).pdf” — a sorrendben rendezhető. */
+function kotegDarabNev_(alap, r) {
+  const k = (n) => (n < 10 ? '0' : '') + n;
+  return alap + ' (' + (r.tol === r.ig ? k(r.tol) : k(r.tol) + '-' + k(r.ig)) + '. oldal).pdf';
+}
+
+const AI_KOTEG_UTASITAS =
+  'Ez a PDF több, egymás után beszkennelt dokumentumot tartalmazhat (számlák, díjbekérők, banki igazolások, ' +
+  'szerződések stb.). Add meg sorban, melyik oldaltól melyik oldalig tart egy-egy dokumentum.\n' +
+  '- Egy dokumentum: egy számla (akár több oldalas is), egy díjbekérő, egy banki igazolás vagy egy más irat. ' +
+  'A számla folytatólagos oldalai (pl. „2/3. oldal”, tételsorok folytatása) ugyanahhoz a dokumentumhoz tartoznak.\n' +
+  '- Minden oldal pontosan egy dokumentumhoz tartozzon, kihagyás és átfedés nélkül; az üres oldal az előtte ' +
+  'lévő dokumentumhoz.\n' +
+  '- tol, ig: az első és az utolsó oldal sorszáma a PDF-ben, 1-től.\n' +
+  '- tipus: szamla, nyugta, dijbekero, elolegszamla, jovairas, bankigazolas vagy egyeb.\n' +
+  '- megnevezes: rövid leírás, pl. a számla vagy díjbekérő sorszáma és a kiállító neve, vagy „banki igazolás”.';
+const AI_KOTEG_MEZOK = ['dokumentumok'];
+
+/** A Gemini szerinti dokumentumhatárok, ellenőrizve; null, ha nincs Gemini vagy a válasz nem jó. */
+function kotegReszei_(blob, oldal) {
+  const g = geminiProbalkozas_((kulcs, modell) => geminiOlvasas_(
+    [{ mime: 'application/pdf', data: Utilities.base64Encode(blob.getBytes()) }],
+    kulcs, modell, AI_KOTEG_UTASITAS + '\nA PDF ' + oldal + ' oldalas.', AI_KOTEG_MEZOK,
+    (a) => (Array.isArray(a.dokumentumok) ? a.dokumentumok : [])));
+  if (!g) return null;
+  const reszek = kotegReszek_(oldal, g.eredmeny);
+  if (!reszek) Logger.log('A köteg oldalhatárai nem egyértelműek (' + blob.getName() + '): ' + JSON.stringify(g.eredmeny));
+  return reszek;
+}
+
+/** A dokumentumhatárok sorrendben, hézag és átfedés nélkül az 1..db oldalakra; különben null (tiszta függvény). */
+function kotegReszek_(db, dokumentumok) {
+  if (!Array.isArray(dokumentumok) || !dokumentumok.length || !(db > 0)) return null;
+  const r = dokumentumok.map(d => ({
+    tol: Number(d.tol), ig: Number(d.ig), tipus: String(d.tipus || ''), megnevezes: String(d.megnevezes || '').trim(),
+  })).sort((a, b) => a.tol - b.tol);
+  let kov = 1;
+  for (const x of r) {
+    if (x.tol !== kov || !(x.ig >= x.tol) || Math.round(x.tol) !== x.tol || Math.round(x.ig) !== x.ig) return null;
+    kov = x.ig + 1;
+  }
+  return kov === db + 1 ? r : null;
+}
+
+/**
+ * A PDF darabolása a pdf-lib könyvtárral (aszinkron). Visszaad: Promise<[Blob]>,
+ * reszek szerint ({ tol, ig } 1-től számozott oldalak).
+ */
+async function pdfSzetvagasa_(blob, reszek) {
+  const PDFDocument = pdfLib_().PDFDocument;
+  const forras = await PDFDocument.load(new Uint8Array(blob.getBytes()), { ignoreEncryption: true });
+  const ki = [];
+  for (const r of reszek) {
+    const uj = await PDFDocument.create();
+    const idx = [];
+    for (let i = r.tol - 1; i < r.ig; i++) idx.push(i);
+    (await uj.copyPages(forras, idx)).forEach(o => uj.addPage(o));
+    // objektumfolyam nélkül: így a szkennelt darabot a szkennelt_ felismeri (és mehet a Gemininek)
+    const b = await uj.save({ useObjectStreams: false });
+    ki.push(Utilities.newBlob(Array.from(new Int8Array(b.buffer, b.byteOffset, b.byteLength)), 'application/pdf', 'resz.pdf'));
+  }
+  return ki;
+}
+
+/**
+ * A pdf-lib (MIT licenc, 1.17.1) a GitHub-tárolóból, a robot kódja mellől
+ * (pdf-lib.min.js), ellenőrzőösszeggel. Ritkán kell (csak köteghez), ezért nem tároljuk.
+ */
+const PDF_LIB = { UTVONAL: 'apps-script/pdf-lib.min.js',
+                  SHA256: '0f9a5cad07941f0826586c94e089d89b918c46e5c17cf2d5a3c6f666e3bc694f' };
+let PDF_LIB_ = null;
+function pdfLib_() {
+  if (PDF_LIB_) return PDF_LIB_;
+  const repo = typeof BETOLTO === 'object' ? BETOLTO : { REPO: 'YOUR_GITHUB_USER/YOUR_REPO', AG: 'main' };
+  const v = UrlFetchApp.fetch('https://api.github.com/repos/' + repo.REPO + '/contents/' + PDF_LIB.UTVONAL + '?ref=' + repo.AG, {
+    headers: { Authorization: 'Bearer ' + PropertiesService.getScriptProperties().getProperty('GITHUB_TOKEN'),
+               Accept: 'application/vnd.github.raw' },
+    muteHttpExceptions: true,
+  });
+  if (v.getResponseCode() !== 200) throw new Error('a pdf-lib nem tölthető le (HTTP ' + v.getResponseCode() + ')');
+  const bajtok = v.getContent();
+  const hash = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bajtok)
+    .map(b => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
+  if (hash !== PDF_LIB.SHA256) throw new Error('a pdf-lib ellenőrzőösszege nem egyezik');
+  // A pdf-lib mentés közben setTimeout-tal „pihen”; az Apps Scriptben ilyen nincs — azonnal továbbmegy.
+  if (typeof globalThis.setTimeout !== 'function') {
+    globalThis.setTimeout = (fn) => { fn(); return 0; };
+    globalThis.clearTimeout = () => {};
+  }
+  const ns = {};
+  new Function(Utilities.newBlob(bajtok).getDataAsString('UTF-8')).call(ns);
+  if (!ns.PDFLib || !ns.PDFLib.PDFDocument) throw new Error('a pdf-lib nem töltődött be');
+  PDF_LIB_ = ns.PDFLib;
+  return PDF_LIB_;
+}
+
+/**
+ * Egy fotós számla (egy vagy több oldal) mentése. Több oldalnál a Gemini az
+ * összes oldalt egyszerre olvassa, az oldalak egy PDF-be kerülnek a cég
+ * Bejövő/év/hó mappájába, az eredeti fotók a _Beolvasott/fotók mappába.
+ * Gyanús dátumnál a Gemini még egyszer, célzottan megnézi a dátumot; ha akkor
+ * is gyanús, a fájl a feltöltés hónapjába kerül, és a sor megjegyzést kap.
+ * Ha a PDF nem készül el, az első fotó a PDF, a többi linkje a megjegyzésbe kerül.
+ */
+function fotoSzamlaMentese_(csoport, gyoker, ma, kesz) {
+  let kodolt = null;   // base64 csak akkor, ha tényleg megy a Gemininek
+  const base64 = () => kodolt || (kodolt = csoport.map(o => ({ mime: o.mime, data: Utilities.base64Encode(o.blob.getBytes()) })));
+  let adat = fotoAdatokOsszevonasa_(csoport.map(o => o.adat), ma);
+  if (csoport.length > 1) {
+    const g = geminiProbalkozas_((kulcs, modell) =>
+      geminiOlvasas_(base64(), kulcs, modell, AI_UTASITAS + AI_TOBB_OLDAL, AI_MEZOK.concat(['oldalszamok'])));
+    if (g) {
+      const egyben = g.eredmeny;
+      const sorrend = oldalSorrend_(csoport.length, egyben.oldalszamok);
+      if (sorrend) csoport = sorrend.map(i => csoport[i]);
+      Object.keys(adat).forEach(k => { if (!egyben[k]) egyben[k] = adat[k]; });
+      adat = egyben;
+    }
+    Logger.log('Több oldalas fotós számla (' + csoport.length + ' oldal): ' + csoport.map(o => o.nev).join(', '));
+  }
+  const elso = csoport[0];
+  const megjegyzes = [];
+  let datum = honapDatum_(adat.telj, adat.kelt, ma);
+  if (gyanusDatum_(adat.kelt || adat.telj, ma)) {
+    const g = geminiProbalkozas_((kulcs, modell) =>
+      geminiOlvasas_(base64(), kulcs, modell, AI_DATUM_UTASITAS, AI_DATUM_MEZOK));
+    const ujra = g ? g.eredmeny : null;
+    if (ujra && !gyanusDatum_(ujra.kelt || ujra.telj, ma)) {
+      Logger.log('Dátum újraolvasva: ' + (adat.kelt || adat.telj || 'nincs') + ' → ' + (ujra.kelt || ujra.telj));
+      AI_DATUM_MEZOK.forEach(m => { if (ujra[m]) adat[m] = ujra[m]; });
+      datum = honapDatum_(adat.telj, adat.kelt, ma);
+    } else {
+      megjegyzes.push('a fotón olvasott dátum gyanús (' + (adat.kelt || adat.telj || 'nincs') + ') – ellenőrizd');
+      datum = ma;
     }
   }
-  return stat.mentett;
+  const cegNev = elso.cegNev;
+  const partner = adat.kiallito || '';
+  const cel = utvonal_(elso.cegMappa, ['Bejövő', datum.slice(0, 4), datum.slice(5, 7)]);
+  const elotag = datum + '_' + slug_(partner || 'ismeretlen') + '_';
+  const kiterjesztes = (o) => (o.nev.match(/\.(jpe?g|png|heic|heif|webp)$/i) || ['.jpg'])[0].toLowerCase();
+  const eredeti = (o) => slug_(o.nev.replace(/\.(jpe?g|png|heic|heif|webp)$/i, ''));
+
+  let pdf = null;
+  if (csoport.length > 1) {
+    try {
+      const nev = elotag + slug_(adat.szamlaszam || eredeti(elso)) + '.pdf';
+      pdf = fajlMentese_(cel, fotokPdfbe_(csoport.map(o => o.fajl)).setName(nev));
+    } catch (err) {
+      Logger.log('A fotókat nem sikerült egy PDF-be fűzni: ' + err);
+    }
+  }
+  // Az eredeti fotók: egy PDF mellett a _Beolvasott/fotók mappába, különben a hónap mappájába.
+  const hova = pdf ? utvonal_(gyoker, ['_Beolvasott', 'fotók']) : cel;
+  const fotoFajlok = csoport.map(o => {
+    const ujNev = elotag + eredeti(o) + kiterjesztes(o);
+    try {
+      o.fajl.setName(ujNev);
+      o.fajl.moveTo(hova);
+      return o.fajl;
+    } catch (err) {
+      // Más tulajdonában lévő fájl: az eredeti marad; PDF nélkül másolat kerül a helyére.
+      kesz[o.fajl.getId()] = true;
+      return pdf ? o.fajl : fajlMentese_(hova, o.blob.setName(ujNev));
+    }
+  });
+  if (!pdf) {
+    pdf = fotoFajlok[0];
+    if (fotoFajlok.length > 1) megjegyzes.push('további oldalak: ' + fotoFajlok.slice(1).map(f => f.getUrl()).join(' '));
+  }
+  const sheet = lap_(cegNev);
+  const beirva = zarral_(() => sorHozzaadasa_(sheet, {
+    'Azonosító': elso.azon, 'Cég': cegNev, 'Irány': 'Bejövő', 'Kelt': adat.kelt || '', 'Teljesítés': adat.telj || '',
+    'Fizetési határidő': adat.fizh || '', 'Partner': partner, 'Partner adószám': adat.adoszam || '',
+    'Számlaszám': adat.szamlaszam || '', 'Bruttó': adat.brutto || '', 'Pénznem': adat.penznem || '',
+    'PDF': pdf.getUrl(), 'Forrás': 'Drive', 'Típus': tipusKod_(adat.tipus), 'Fizetési mód': adat.fizmod || '',
+    'Megjegyzés': megjegyzes.join('; '), 'Rögzítve': new Date(),
+  }) || true, 30000);
+  if (!beirva) { Logger.log('Nem írhattam a táblázatba: ' + elso.nev); return false; }
+  csoport.forEach(o => {
+    felvettAzonok_.push(o.azon);
+    if (azonKeszlet_) azonKeszlet_[o.azon] = true;
+  });
+  return true;
+}
+
+/**
+ * A fotók egy A4-es PDF-be, oldalanként egy kép. A HEIC-et a PDF-készítő nem
+ * ismeri, ezért a Drive saját, nagy felbontású előnézeti képét (JPEG) használjuk;
+ * ez a telefon szerinti elforgatást is helyesen mutatja.
+ */
+function fotokPdfbe_(fajlok) {
+  const oldalak = fajlok.map(f => {
+    const kep = fotoJpegkent_(f);
+    const bajtok = kep.getBytes();
+    const meret = kepMeret_(bajtok) || { w: 210, h: 297 };
+    return { mime: kep.getContentType() || 'image/jpeg', data: Utilities.base64Encode(bajtok), w: meret.w, h: meret.h };
+  });
+  return Utilities.newBlob(fotoPdfHtml_(oldalak), 'text/html', 'oldalak.html').getAs('application/pdf');
+}
+
+/** A fotó JPEG/PNG képként: a Drive előnézeti képe, vagy JPG/PNG-nél maga a fájl. */
+function fotoJpegkent_(f) {
+  try {
+    const link = (Drive.Files.get(f.getId(), { fields: 'thumbnailLink' }) || {}).thumbnailLink;
+    if (link) {
+      const v = UrlFetchApp.fetch(link.replace(/=s\d+$/, '') + '=s2400', {
+        headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true,
+      });
+      const b = v.getBlob();
+      if (v.getResponseCode() === 200 && /^image\/(jpeg|png)/.test(String(b.getContentType()))) return b;
+      Logger.log('Előnézeti kép nem jött (' + f.getName() + '): HTTP ' + v.getResponseCode() + ', ' + b.getContentType());
+    }
+  } catch (err) {
+    Logger.log('Előnézeti kép hiba (' + f.getName() + '): ' + err);
+  }
+  if (/jpeg|png/.test(kepTipus_(f.getMimeType(), f.getName()))) return f.getBlob();
+  throw new Error('a fotónak (' + f.getName() + ') még nincs előnézeti képe a Drive-ban');
 }
 
 /**
@@ -576,6 +893,51 @@ function emailes_(forras) {
 }
 
 /**
+ * Nem számla (szerződés, teljesítésigazolás, árajánlat): se számlaszám, se kelt;
+ * vagy nincs számlaszáma, és a Gemini „egyeb”-nek látta, vagy a címe ilyen irat.
+ */
+function nemSzamlaIrat_(adat, szoveg) {
+  if (adat.szamlaszam) return false;
+  if (!adat.kelt || adat.tipus === 'egyeb') return true;
+  return /^\s*(teljesítés\s*-?\s*igazolás|(megbízási|vállalkozási|tervezési|adásvételi|keret)?\s*szerződés|árajánlat)\s*$/im
+    .test(String(szoveg || '').slice(0, 3000));
+}
+
+/** A Gemini szerinti típus a lap kódjaival (díjbekérő: D, előlegszámla: ES), ahogy a számlázz.hu-s soroknál. */
+function tipusKod_(t) {
+  return { dijbekero: 'D', elolegszamla: 'ES' }[t] || t || '';
+}
+
+/** Számlaként felvett nem-számla sor: e-mailes vagy Drive-os, „egyeb” típusú, számlaszám nélküli, nem kézi. */
+function nemSzamlaSor_(s) {
+  return emailes_(s['Forrás']) && String(s['Típus']) === 'egyeb' && !String(s['Számlaszám'] || '').trim() &&
+    !kezi_(s['Kézzel rendezve']);
+}
+
+/**
+ * A korábban számlaként felvett nem-számla iratok (pl. szerződés): a sor törlődik,
+ * a PDF a Számlák/_Nem számla mappába kerül (nem a kukába).
+ */
+function nemSzamlaSorokRendezese_(sheet) {
+  const adat = sheet.getDataRange().getValues();
+  const fej = adat[0];
+  const sorok = adat.slice(1).map(r => { const o = {}; fej.forEach((n, i) => { o[n] = r[i]; }); return o; }).filter(nemSzamlaSor_);
+  if (!sorok.length) return;
+  const mappa = utvonal_(gyoker_(), ['_Nem számla']);
+  sorok.forEach(s => {
+    const id = (/\/d\/([^/?]+)/.exec(String(s['PDF'] || '')) || [])[1];
+    try {
+      if (id) DriveApp.getFileById(id).moveTo(mappa);
+    } catch (err) {
+      Logger.log('A PDF nem került át a _Nem számla mappába (' + s['Partner'] + '): ' + err);
+    }
+  });
+  const torolt = sorokEltavolitasa_(sheet, sorok.map(s => s['Azonosító']));
+  sorok.filter(s => torolt.indexOf(s['Azonosító']) !== -1).forEach(s => Logger.log(
+    'Nem számla, kivettem a számlák közül (PDF: Számlák/_Nem számla): ' + sheet.getName() + ' – ' + s['Partner']));
+}
+
+/**
  * Egy számla-PDF adatai. Előbb az ingyenes út: a Google szövegfelismerője +
  * a címkekereső. Csak ha így hiányzik/gyanús egy fontos mező, és van
  * GEMINI_API_KEY, és a havi keretből még van, akkor kérdezzük a Geminit (a
@@ -589,36 +951,75 @@ function szamlaOlvasas_(blob, levelSzoveg, kepMime) {
   if (!kepMime || /jpeg|png/.test(kepMime)) {
     try { t = pdfSzoveg_(blob); } catch (err) { if (!kepMime) throw err; }
   }
+  // Banki igazolás („Online Számlatörténet”): nem számla, hanem fizetési bizonyíték.
+  const igazolas = bankIgazolas_(t);
+  if (igazolas) return igazolasOlvasas_(blob, kepMime, t, igazolas);
   const ingyenes = { adat: pdfAdatok_(t, KONFIG.SAJAT_ADOSZAMOK), cegSzoveg: t, szoveg: t, forras: 'szövegfelismerés' };
   // Elektronikus (szöveges) PDF-et és a számlázóprogramok számláit soha nem
   // küldjük a Gemininek — azokat a hagyományos módszer pontosan olvassa.
   if (!kepMime && (!szkennelt_(blob) || /szamlazz\.hu|billingo/i.test(String(levelSzoveg || '')))) return ingyenes;
   if (!hianyos_(ingyenes.adat)) return ingyenes;
 
+  const g = geminiProbalkozas_((kulcs, modell) => geminiSzamlaAdatok_(blob, kulcs, modell, kepMime));
+  if (!g) return ingyenes;
+  const adat = g.eredmeny;
+  if (adat.tipus === 'bankigazolas') return igazolasOlvasas_(blob, kepMime, t, { hianyos: true });
+  // A cégfelismeréshez a teljes felismert szöveg is jó (vevő neve, adószáma).
+  return { adat: adat, cegSzoveg: adat.vevoNev + ' ' + adat.vevoAdoszam + '\n' + t,
+           szoveg: JSON.stringify(adat) + '\n' + t, forras: g.modell };
+}
+
+/**
+ * Banki igazolás olvasása: ha a szövegből nem jött ki minden (szkennelt lap),
+ * a Gemini olvassa. Visszaad: { adat: {}, cegSzoveg, szoveg, forras, bankIgazolas }.
+ */
+function igazolasOlvasas_(blob, kepMime, t, igazolas) {
+  let ig = igazolas;
+  let forras = 'szövegfelismerés';
+  if (ig.hianyos) {
+    const g = geminiProbalkozas_((kulcs, modell) => geminiOlvasas_(
+      [{ mime: kepMime || 'application/pdf', data: Utilities.base64Encode(blob.getBytes()) }],
+      kulcs, modell, AI_BANK_UTASITAS, AI_BANK_MEZOK, aiBankAdatok_));
+    if (g) {
+      // ami a Geminiből hiányzik, azt a szövegből olvasott mezőkből pótoljuk
+      const szovegbol = igazolas.hianyos && igazolas.osszeg !== undefined ? igazolas : {};
+      ig = g.eredmeny;
+      ['datum', 'osszeg', 'kozlemeny', 'partner', 'ugyfel', 'tranzakcio', 'partnerSzamla']
+        .forEach(k => { if (!ig[k] && szovegbol[k]) ig[k] = szovegbol[k]; });
+      ig.hianyos = !ig.datum || !ig.osszeg;
+      forras = g.modell;
+    }
+  }
+  return { adat: {}, cegSzoveg: (ig.ugyfel || '') + '\n' + t, szoveg: t, forras: forras, bankIgazolas: ig };
+}
+
+/**
+ * Gemini-hívás a havi kerettel (GEMINI_HAVI_MAX) és a modellek sorrendjével.
+ * A hivas(kulcs, modell) végzi a kérést. Visszaad: { eredmeny, modell }, vagy
+ * null, ha nincs kulcs, elfogyott a keret, vagy egyik modell sem sikerült.
+ */
+function geminiProbalkozas_(hivas) {
   const props = PropertiesService.getScriptProperties();
   const kulcs = props.getProperty('GEMINI_API_KEY');
-  if (!kulcs) return ingyenes;
+  if (!kulcs) return null;
   const honap = Utilities.formatDate(new Date(), 'Europe/Budapest', 'yyyy-MM');
   const szamlalo = JSON.parse(props.getProperty('GEMINI_SZAMLALO') || '{}');
   if ((szamlalo[honap] || 0) >= KONFIG.GEMINI_HAVI_MAX) {
-    Logger.log('Gemini: az e havi ' + KONFIG.GEMINI_HAVI_MAX + ' hívás elfogyott, marad a szövegfelismerés.');
-    return ingyenes;
+    Logger.log('Gemini: az e havi ' + KONFIG.GEMINI_HAVI_MAX + ' hívás elfogyott.');
+    return null;
   }
   for (const modell of KONFIG.GEMINI_MODELLEK) {
     try {
       szamlalo[honap] = (szamlalo[honap] || 0) + 1;
       props.setProperty('GEMINI_SZAMLALO', JSON.stringify(szamlalo));
-      const adat = geminiSzamlaAdatok_(blob, kulcs, modell, kepMime);
-      // A cégfelismeréshez a teljes felismert szöveg is jó (vevő neve, adószáma).
-      return { adat: adat, cegSzoveg: adat.vevoNev + ' ' + adat.vevoAdoszam + '\n' + t,
-               szoveg: JSON.stringify(adat) + '\n' + t, forras: modell };
+      return { eredmeny: hivas(kulcs, modell), modell: modell };
     } catch (err) {
       Logger.log('Gemini (' + modell + ') nem sikerült: ' + err);
       // Fizetési / jogosultsági hiba a projekt egészére vonatkozik: a többi modell sem menne.
       if (/HTTP (401|402|403)/.test(String(err))) break;
     }
   }
-  return ingyenes;
+  return null;
 }
 
 /**
@@ -652,29 +1053,81 @@ const AI_UTASITAS =
   '- kiallito_*: aki a számlát kiállította (szállító, eladó); vevo_*: a vevő. Adószám úgy, ahogy a számlán áll ' +
   '(magyar: 12345678-1-23; külföldi: országkóddal, pl. IE4276970QH).\n' +
   '- fizetesi_mod: szó szerint a számláról (pl. „átutalás”, „Finanszírozás”, „készpénz”, „bankkártya”).\n' +
-  '- tipus: szamla, nyugta, dijbekero, elolegszamla, jovairas vagy egyeb.';
+  '- tipus: szamla, nyugta, dijbekero, elolegszamla, jovairas vagy egyeb. Ha a dokumentum nem számla, hanem egy ' +
+  'utalás banki igazolása (pl. „Online Számlatörténet”, terhelési vagy jóváírási értesítő): bankigazolas. Ha más, ' +
+  'nem számla jellegű irat (szerződés, teljesítésigazolás, árajánlat, megrendelés): egyeb, és a szamlaszam üres ' +
+  '(a szerződés vagy megrendelés száma nem számlaszám).';
+
+// Banki igazolás (egy utalás adatai a bank netbankjából) — ha a szövegfelismerés nem elég.
+const AI_BANK_UTASITAS =
+  'Ez egy banki igazolás egyetlen utalásról (pl. MBH „Online Számlatörténet”). Olvasd ki pontosan, ne találgass; ' +
+  'ami nincs rajta, az legyen üres szöveg (az összegnél 0).\n' +
+  '- datum: a könyvelés dátuma (ha nincs, az értéknap) ÉÉÉÉ-HH-NN alakban.\n' +
+  '- osszeg: a terhelés összege negatív számként, a jóváírás összege pozitívként (ezres elválasztó nélkül).\n' +
+  '- kozlemeny: a közlemény szó szerint.\n' +
+  '- partner: terhelésnél a címzett (kedvezményezett) neve, jóváírásnál a megbízó neve.\n' +
+  '- ugyfel: a számlatulajdonos ügyfél neve és azonosítója, ahogy a lap tetején áll.\n' +
+  '- tranzakcio: a tranzakcióazonosító.\n' +
+  '- partner_szamla: az ellenszámla száma.';
+const AI_BANK_MEZOK = ['datum', 'osszeg', 'kozlemeny', 'partner', 'ugyfel', 'tranzakcio', 'partner_szamla'];
+
+// A fotók sorrendje nem mindig az oldalak sorrendje (pl. hátulról fotózva): a Gemini megmondja.
+const AI_OLDAL_KERES =
+  '\nAz oldalszamok mezőbe a képek sorrendjében írd be, hogy az adott kép a számla hányadik oldala, ahogy a ' +
+  'lapon áll (pl. „Oldal: 2” vagy „2/3” → 2); ha egy képről nem derül ki, 0.';
+
+// Több fotóból álló számla: minden oldal egy kérésben megy, a Gemini az egészet látja.
+const AI_TOBB_OLDAL =
+  '\nA képek ugyanannak a számlának az oldalai, sorrendben. Az adatokat az egész számla alapján add meg; ' +
+  'a brutto a teljes bruttó végösszeg (gyakran az utolsó oldalon), ne a nettó összeg vagy egy részösszeg.' +
+  AI_OLDAL_KERES;
+
+// Gyanús dátum (hiányzik, vagy az évszám nem illik a feltöltés idejéhez): második, célzott olvasás.
+const AI_DATUM_UTASITAS =
+  'Ez egy számla fotója (több kép esetén ugyanannak a számlának az oldalai). Az előző kiolvasásnál a dátum ' +
+  'gyanús volt: hiányzott, vagy az évszám nem illett a feltöltés idejéhez. Nézd meg újra nagyon figyelmesen a ' +
+  'kiállítás (kelt), a teljesítés (telj) és a fizetési határidő (fizh) dátumát, az évszám minden számjegyét ' +
+  'külön ellenőrizve. Ne a számlán szereplő más dátumot add meg (pl. gyártási év, forgalomba helyezés). ' +
+  'ÉÉÉÉ-HH-NN alakban; ami nincs rajta vagy nem olvasható, az legyen üres szöveg. Ne találgass.';
+const AI_DATUM_MEZOK = ['kelt', 'telj', 'fizh'];
 
 const AI_MEZOK = ['szamlaszam', 'tipus', 'kelt', 'telj', 'fizh', 'brutto', 'penznem', 'kiallito_nev',
                   'kiallito_adoszam', 'vevo_nev', 'vevo_adoszam', 'fizetesi_mod'];
 
 /** A Gemini válaszsémája (a generationConfig.responseSchema formátuma). */
-function aiSema_() {
+function aiSema_(mezok) {
+  const m = mezok || AI_MEZOK;
   const props = {};
-  AI_MEZOK.forEach(m => { props[m] = { type: 'STRING' }; });
-  props.brutto = { type: 'NUMBER' };
-  props.tipus = { type: 'STRING', enum: ['szamla', 'nyugta', 'dijbekero', 'elolegszamla', 'jovairas', 'egyeb'] };
-  return { type: 'OBJECT', properties: props, required: AI_MEZOK, propertyOrdering: AI_MEZOK };
+  m.forEach(n => { props[n] = { type: 'STRING' }; });
+  ['brutto', 'osszeg'].forEach(n => { if (props[n]) props[n] = { type: 'NUMBER' }; });
+  if (props.oldalszamok) props.oldalszamok = { type: 'ARRAY', items: { type: 'NUMBER' } };
+  if (props.dokumentumok) {
+    const d = ['tol', 'ig', 'tipus', 'megnevezes'];
+    props.dokumentumok = { type: 'ARRAY', items: { type: 'OBJECT', required: d, propertyOrdering: d, properties: {
+      tol: { type: 'NUMBER' }, ig: { type: 'NUMBER' }, megnevezes: { type: 'STRING' },
+      tipus: { type: 'STRING', enum: ['szamla', 'nyugta', 'dijbekero', 'elolegszamla', 'jovairas', 'bankigazolas', 'egyeb'] },
+    } } };
+  }
+  if (props.tipus) props.tipus = { type: 'STRING', enum: ['szamla', 'nyugta', 'dijbekero', 'elolegszamla', 'jovairas', 'egyeb', 'bankigazolas'] };
+  return { type: 'OBJECT', properties: props, required: m, propertyOrdering: m };
 }
 
 /** A PDF-et a Gemini API-nak küldi (generateContent), JSON-séma szerinti választ kér. */
 function geminiSzamlaAdatok_(blob, kulcs, modell, mime) {
-  const pdf = Utilities.base64Encode(blob.getBytes());
+  return geminiOlvasas_([{ mime: mime, data: Utilities.base64Encode(blob.getBytes()) }], kulcs, modell);
+}
+
+/**
+ * Egy vagy több fájl (PDF vagy fotó, base64) a Gemininek egy kérésben.
+ * reszek: [{ mime, data }]; utasitas és mezok nélkül a teljes számlaolvasás.
+ */
+function geminiOlvasas_(reszek, kulcs, modell, utasitas, mezok, feldolgozo) {
   const hivas = (semaval) => UrlFetchApp.fetch(
     'https://generativelanguage.googleapis.com/v1beta/models/' + modell + ':generateContent', {
       method: 'post',
       contentType: 'application/json',
       headers: { 'x-goog-api-key': kulcs },
-      payload: JSON.stringify(geminiKeres_(pdf, semaval, mime)),
+      payload: JSON.stringify(geminiKeres_(reszek, semaval, null, utasitas, mezok)),
       muteHttpExceptions: true,
     });
   let valasz = hivas(true);
@@ -688,34 +1141,46 @@ function geminiSzamlaAdatok_(blob, kulcs, modell, mime) {
   const u = json.usageMetadata || {};
   Logger.log('Gemini (' + modell + ') tokenek: be ' + (u.promptTokenCount || '?') + ', ki ' +
              ((u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0)));
-  return geminiValaszFeldolgozasa_(json);
+  return geminiValaszFeldolgozasa_(json, feldolgozo);
 }
 
 /** A generateContent kérés törzse (tiszta függvény, tesztelhető). */
-function geminiKeres_(pdfBase64, semaval, mime) {
+function geminiKeres_(adat, semaval, mime, utasitas, mezok) {
+  // adat: egy base64 szöveg (mime-mal), vagy több rész: [{ mime, data }] — pl. egy számla oldalai.
+  const reszek = Array.isArray(adat) ? adat : [{ mime: mime, data: adat }];
+  const m = mezok || AI_MEZOK;
   const config = { responseMimeType: 'application/json', temperature: 0 };
-  if (semaval) config.responseSchema = aiSema_();
+  if (semaval) config.responseSchema = aiSema_(m);
   return {
     contents: [{
       role: 'user',
-      parts: [
-        { inlineData: { mimeType: mime || 'application/pdf', data: pdfBase64 } },
-        { text: AI_UTASITAS + '\nA válasz egyetlen JSON-objektum ezekkel a kulcsokkal: ' + AI_MEZOK.join(', ') + '.' },
-      ],
+      parts: reszek.map(r => ({ inlineData: { mimeType: r.mime || 'application/pdf', data: r.data } })).concat([
+        { text: (utasitas || AI_UTASITAS) + '\nA válasz egyetlen JSON-objektum ezekkel a kulcsokkal: ' + m.join(', ') + '.' },
+      ]),
     }],
     generationConfig: config,
   };
 }
 
 /** A Gemini válaszából a kiolvasott adatok (tiszta függvény, tesztelhető). */
-function geminiValaszFeldolgozasa_(valasz) {
+function geminiValaszFeldolgozasa_(valasz, feldolgozo) {
   const jelolt = (valasz.candidates || [])[0];
   if (!jelolt) throw new Error('nincs válasz' + (valasz.promptFeedback ? ': ' + JSON.stringify(valasz.promptFeedback) : ''));
   if (jelolt.finishReason && jelolt.finishReason !== 'STOP') throw new Error('félbemaradt: ' + jelolt.finishReason);
   const szoveg = ((jelolt.content || {}).parts || []).filter(p => p.text && !p.thought).map(p => p.text).join('');
   // séma nélküli válasznál előfordulhat ```json … ``` keret
   const json = szoveg.replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '');
-  return aiAdatok_(JSON.parse(json));
+  return (feldolgozo || aiAdatok_)(JSON.parse(json));
+}
+
+/** A Gemini által kiolvasott banki igazolás, ellenőrizve (a bankIgazolas_ alakjában). */
+function aiBankAdatok_(a) {
+  const sz = (x) => String(x === undefined || x === null ? '' : x).trim();
+  const n = typeof a.osszeg === 'number' ? a.osszeg : Number(sz(a.osszeg).replace(/[^0-9,.\-]/g, '').replace(',', '.'));
+  const datum = isoDatum_(sz(a.datum));   // „2026.11.09.” alakban is jöhet
+  const osszeg = isFinite(n) && n !== 0 ? n : 0;
+  return { datum: datum, osszeg: osszeg, kozlemeny: sz(a.kozlemeny), partner: sz(a.partner), ugyfel: sz(a.ugyfel),
+           tranzakcio: sz(a.tranzakcio), partnerSzamla: sz(a.partner_szamla), hianyos: !datum || !osszeg };
 }
 
 /** Az AI által kiolvasott mezők a pdfAdatok_ szerinti alakban, ellenőrizve. */
@@ -736,6 +1201,7 @@ function aiAdatok_(a) {
     vevoAdoszam: sz(a.vevo_adoszam),
     fizmod: sz(a.fizetesi_mod),
     tipus: sz(a.tipus),
+    oldalszamok: Array.isArray(a.oldalszamok) ? a.oldalszamok.map(Number) : [],
   };
 }
 
@@ -889,7 +1355,7 @@ function egyeztetes() {
 function egyeztetes_() {
   let t = Date.now();
   const ido = (mi) => { Logger.log(mi + ': ' + Math.round((Date.now() - t) / 1000) + ' mp'); t = Date.now(); };
-  lapok_().forEach(sheet => { adattisztitas_(sheet); egyeztetesLapon_(sheet); });
+  lapok_().forEach(sheet => { nemSzamlaSorokRendezese_(sheet); adattisztitas_(sheet); egyeztetesLapon_(sheet); });
   ido('Egyeztetés a lapokon');
   partnerNevekEgysegesitese();
   ido('Partnernevek');
@@ -1104,6 +1570,50 @@ function mentsBanktranz_(xml, ceg) {
 }
 
 /**
+ * Banki igazolás (egy utalás PDF-je a netbankból, e-mailben vagy a Drive-on)
+ * a Bank lapra. A PDF a Számlák/_Bank/igazolások mappába kerül (fajl: az
+ * eredeti Drive-fájl, ezt mozgatjuk; különben a blob másolata). Ha a tétel a
+ * letöltött kivonatban már benne van, nem vesszük fel újra; ha a kivonat
+ * később hozza, a kivonat sora marad (mint a számlázz.hu-s tételeknél).
+ * Igaz, ha az igazolás rendben feldolgozva (felvéve vagy már megvolt).
+ */
+function bankIgazolasMentese_(blob, ig, cegNev, fajl) {
+  if (!cegNev || !ig || ig.hianyos || !ig.datum || !ig.osszeg) {
+    Logger.log('Banki igazolás, de nem olvasható ki teljesen vagy nem tudom, melyik cégé: ' +
+               (blob.getName() || '') + ' (' + (cegNev || 'cég ?') + ', ' + JSON.stringify(ig || {}) + ')');
+    return false;
+  }
+  const kiterjesztes = (String((fajl ? fajl.getName() : blob.getName()) || '').match(/\.[a-z0-9]{3,4}$/i) || ['.pdf'])[0].toLowerCase();
+  const nev = ig.datum + '_' + slug_(ig.partner || 'utalas') + '_' + slug_(ig.kozlemeny || String(Math.round(Math.abs(ig.osszeg)))) + kiterjesztes;
+  const mappa = utvonal_(gyoker_(), ['_Bank', 'igazolások']);
+  let url = '';
+  if (fajl) {
+    try { fajl.setName(nev); fajl.moveTo(mappa); url = fajl.getUrl(); } catch (err) { url = ''; }
+  }
+  if (!url) url = fajlMentese_(mappa, blob.setName(nev)).getUrl();
+
+  const bank = bankLap_();
+  const bf = (n) => BANK_OSZLOPOK.indexOf(n);
+  const kulcs = 'igazolas:' + (ig.tranzakcio ||
+    [cegNev, ig.datum, Math.round(ig.osszeg), szamlaszamKulcs_(ig.kozlemeny)].join('|'));
+  const adat = bank.getLastRow() > 1 ? bank.getRange(2, 1, bank.getLastRow() - 1, BANK_OSZLOPOK.length).getValues() : [];
+  if (adat.some(r => r[bf('Kulcs')] === kulcs)) return true;
+  const sorok = adat.map(r => bankDuplaSor_(r, bf)).concat([{ ceg: cegNev, datum: ig.datum, osszeg: ig.osszeg, dij: 0, szlz: true }]);
+  if (bankDuplikatumok_(sorok).indexOf(sorok.length - 1) !== -1) {
+    Logger.log('Banki igazolás: a tétel már a kivonatban van (' + ig.datum + ', ' + ig.osszeg + ' Ft, ' + ig.kozlemeny + ')');
+    return true;
+  }
+  const sor = {
+    'Dátum': ig.datum, 'Cég': cegNev, 'Összeg': ig.osszeg, 'Banki díj': '', 'Partner': ig.partner,
+    'Közlemény': ig.kozlemeny, 'Kategória': bankKategoria_({ kozlemeny: ig.kozlemeny, partner: ig.partner, megnevezes: '' }, KONFIG.SAJAT_ADOSZAMOK),
+    'Partner számlaszáma': ig.partnerSzamla || '', 'Banki megnevezés': 'banki igazolás', 'Fájl': url, 'Kulcs': kulcs,
+  };
+  bank.getRange(bank.getLastRow() + 1, 1, 1, BANK_OSZLOPOK.length).setValues([BANK_OSZLOPOK.map(o => sor[o] ?? '')]);
+  Logger.log('Banki igazolás felvéve: ' + cegNev + ' ' + ig.datum + ' ' + ig.osszeg + ' Ft – ' + ig.partner + ' (' + ig.kozlemeny + ')');
+  return true;
+}
+
+/**
  * A számlázz.hu-s tétel kategóriája. A díjak (tranzakciós díjrész, jutalék)
  * itt külön tételként jönnek, a partner nevével — ezek „banki díj”-ak, nem
  * számlafizetések.
@@ -1133,10 +1643,51 @@ function banktranzAdatok_(xml) {
   };
 }
 
+/**
+ * MBH „Online Számlatörténet” (egy utalás igazolása) a PDF szövegéből, vagy
+ * null, ha nem ilyen. A címke és az érték egy sorban vagy egymás alatti
+ * sorban állhat. Ha a fontos mezők (dátum, összeg) nem jönnek ki, { hianyos: true }.
+ */
+function bankIgazolas_(szoveg) {
+  const t = String(szoveg || '');
+  if (!/online\s+sz[áa]mlat[öo]rt[ée]net/i.test(t) || !/(terhel[ée]s|j[óo]v[áa][íi]r[áa]s)\s+[öo]sszege/i.test(t)) return null;
+  const CIMKEK = ['Tranzakció típusa', 'Beküldő csatorna', 'Megbízó neve', 'Megbízó számlaszáma', 'Megbízó bank', 'Címzett',
+    'Ellenszámla száma', 'Közlemény', 'Esedékesség napja', 'Könyvelés', 'Tranzakcióazonosító', 'Narratív', 'Jóváírás',
+    'Jóváírandó számla', 'Terhelés', 'Terhelendő számla', 'Értéknap', 'Jutalékok', 'Átváltási', 'Azonosító adatok', 'Kezdeményező'];
+  const kis = (x) => x.toLowerCase().normalize('NFC');
+  const cimke = (sor) => CIMKEK.some(c => kis(sor).indexOf(kis(c)) === 0);
+  const sorok = t.split(/\r?\n/).map(x => x.replace(/\u00a0/g, ' ').trim()).filter(Boolean);
+  const mezo = (nev) => {
+    const i = sorok.findIndex(x => kis(x).indexOf(kis(nev)) === 0);
+    if (i === -1) return '';
+    const marad = sorok[i].slice(nev.length).replace(/^\s*:?\s*/, '').trim();
+    if (marad) return marad;
+    const kov = sorok[i + 1] || '';
+    return kov && !cimke(kov) ? kov : '';
+  };
+  const szam = (x) => {
+    const n = Number(String(x || '').replace(/[^0-9,.\-]/g, '').replace(/\.(?=\d{3}(\D|$))/g, '').replace(',', '.'));
+    return isFinite(n) && n !== 0 ? Math.abs(n) : 0;
+  };
+  const terheles = szam(mezo('Terhelés összege'));
+  const jovairas = szam(mezo('Jóváírás összege'));
+  const osszeg = terheles ? -terheles : jovairas;
+  const datum = isoDatum_(mezo('Könyvelés dátuma')) || isoDatum_(mezo('Értéknap'));
+  const ugyfel = (/[ÜU]gyf[ée]l\s*:\s*([^\n]*?)(?:\s{2,}|\s+Nyomtat|$)/im.exec(t) || [])[1] || '';
+  return {
+    datum: datum, osszeg: osszeg, kozlemeny: mezo('Közlemény'),
+    partner: terheles ? mezo('Címzett neve') : mezo('Megbízó neve'),
+    ugyfel: ugyfel.trim(), tranzakcio: mezo('Tranzakcióazonosító').replace(/\s+/g, ''),
+    partnerSzamla: mezo('Ellenszámla száma'),
+    // oszloponként tördelt szövegnél a címkék és az értékek elválnak: ilyenkor a Gemini olvas
+    hianyos: !datum || !osszeg || (!mezo('Közlemény') && !mezo(terheles ? 'Címzett neve' : 'Megbízó neve')),
+  };
+}
+
 function bankDuplaSor_(r, bf) {
   return {
     ceg: r[bf('Cég')], datum: isoDatum_(r[bf('Dátum')]), osszeg: Number(r[bf('Összeg')]) || 0,
-    dij: Number(r[bf('Banki díj')]) || 0, szlz: /^szlz:/.test(String(r[bf('Kulcs')])),
+    dij: Number(r[bf('Banki díj')]) || 0, szlz: /^(szlz|igazolas):/.test(String(r[bf('Kulcs')])),
   };
 }
 
@@ -2143,11 +2694,37 @@ function bankParositas_(tetelek, szamlak) {
                  ? 'eltérő összeg: számla ' + Math.round(szamlaOsszeg) + ' Ft, utalás ' + Math.round(Math.abs(t.osszeg)) + ' Ft' : '' };
   });
 
-  // 2. kör: pontos összeg, egyetlen jelölt az időszakban
+  // 1/b. kör: a közleményben egy díjbekérő száma áll. A díjbekérő nem számla:
+  // az utalás az utána kiállított, ugyanannyira szóló előleg- vagy végszámlát
+  // fizeti ugyanannál a partnernél (a díjbekérő keltétől az utalás után 60 napig;
+  // több ilyen közül az utaláshoz legközelebbi keltűt). Kelt nélküli vagy
+  // „egyeb” típusú sor (pl. számlának vett banki igazolás) nem jöhet szóba.
+  const napKulonbseg = (a, b) => Math.abs(Date.parse(a) - Date.parse(b)) / 86400000;
   tetelek.forEach((t, ti) => {
-    if (ki[ti].szamlak.length || t.kategoria) return;
+    const kozl = norm(t.kozlemeny);
+    if (ki[ti].szamlak.length || t.kategoria || !kozl) return;
+    const dijbekero = szamlak.find(s => s.tipus === 'D' && (t.osszeg < 0) === (s.irany === 'Bejövő') &&
+      norm(s.szamlaszam).length >= 5 && kozl.indexOf(norm(s.szamlaszam)) !== -1);
+    if (!dijbekero) return;
     const lehet = jeloltek(t).filter(x => !foglalt[x.i] && Math.abs(Math.abs(Number(x.s.brutto) || 0) - Math.abs(t.osszeg)) < 1 &&
-      (!x.s.kelt || t.datum >= napokkal_(x.s.kelt, -5)) && t.datum <= napokkal_(x.s.fizh || x.s.kelt || t.datum, 60));
+      partnerEgyezik_(x.s.partner, dijbekero.partner) && x.s.kelt && x.s.tipus !== 'egyeb' &&
+      x.s.kelt >= napokkal_(dijbekero.kelt || t.datum, -5) && x.s.kelt <= napokkal_(t.datum, 60));
+    if (!lehet.length) return;
+    lehet.sort((a, b) => napKulonbseg(a.s.kelt || t.datum, t.datum) - napKulonbseg(b.s.kelt || t.datum, t.datum));
+    foglalt[lehet[0].i] = true;
+    ki[ti] = { szamlak: [lehet[0].i], mod: 'díjbekérő', megjegyzes: 'díjbekérő: ' + dijbekero.szamlaszam };
+  });
+
+  // 2. kör: pontos összeg, egyetlen jelölt az időszakban. Az „adó / járulék”
+  // kategóriájú tétel is számlát fizethet (pl. államkincstári számlára utalt
+  // díj), de csak akkor, ha a partner neve is egyezik a számláéval.
+  tetelek.forEach((t, ti) => {
+    const ado = t.kategoria === 'adó / járulék / támogatás';
+    if (ki[ti].szamlak.length || (t.kategoria && !ado)) return;
+    const lehet = jeloltek(t).filter(x => !foglalt[x.i] && Math.abs(Math.abs(Number(x.s.brutto) || 0) - Math.abs(t.osszeg)) < 1 &&
+      (!x.s.kelt || t.datum >= napokkal_(x.s.kelt, -5)) && t.datum <= napokkal_(x.s.fizh || x.s.kelt || t.datum, 60) &&
+      (!ado || partnerEgyezik_(t.partner, x.s.partner)));
+    if (ado && lehet.length !== 1) return;
     if (lehet.length === 1) {
       foglalt[lehet[0].i] = true;
       // Ha a közleményben egy másik számlaszámnak látszó hivatkozás áll (pl. egy
@@ -2391,6 +2968,121 @@ function eredetiKuldo_(felado, szoveg, jelek, sajatCimek) {
 /** Melyik dátum hónapjába kerüljön (KONFIG.HONAP szerint, tartalékkal). */
 function honapDatum_(telj, kelt, tartalek) {
   return (KONFIG.HONAP === 'telj' ? (telj || kelt) : (kelt || telj)) || tartalek;
+}
+
+/**
+ * Gyanús-e egy fotóról olvasott kiállítási dátum (ÉÉÉÉ-HH-NN) a feltöltés
+ * napjához (ma) képest: hiányzik, egy évnél régebbi évből való, vagy a jövőben van.
+ */
+function gyanusDatum_(d, ma) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(d || '').trim());
+  const n = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ma || '').trim());
+  if (!m || !n) return true;
+  const nap = (x) => Date.UTC(Number(x[1]), Number(x[2]) - 1, Number(x[3])) / 86400000;
+  return Number(m[1]) < Number(n[1]) - 1 || nap(m) > nap(n) + 2;
+}
+
+/** Számlaszám összehasonlításhoz: nagybetű, csak betű és szám. */
+function szamlaszamKulcs_(s) {
+  return String(s === undefined || s === null ? '' : s).toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * A fotók számlánként csoportosítva (egy számla több fotón). Egy csoport:
+ * azonos cég és számlaszám. A számlaszám nélküli fotó ahhoz a csoporthoz
+ * kerül, amelyiknél ugyanaz a kiállító adószáma és 15 percen belül töltötték
+ * fel; különben külön csoport. A csoporton belül fájlnév szerinti sorrend
+ * (a telefon a képeket sorszámozza: IMG_9435, IMG_9436 …).
+ */
+function fotoCsoportok_(fotok) {
+  const csoportok = [];
+  const kulcsSzerint = {};
+  const szamosak = fotok.filter(o => szamlaszamKulcs_(o.adat.szamlaszam));
+  const szamNelkuliek = fotok.filter(o => !szamlaszamKulcs_(o.adat.szamlaszam));
+  szamosak.forEach(o => {
+    const k = o.cegNev + '|' + szamlaszamKulcs_(o.adat.szamlaszam);
+    if (!kulcsSzerint[k]) { kulcsSzerint[k] = []; csoportok.push(kulcsSzerint[k]); }
+    kulcsSzerint[k].push(o);
+  });
+  szamNelkuliek.forEach(o => {
+    const adoszam = szamlaszamKulcs_(o.adat.adoszam).slice(0, 8);
+    const hova = adoszam && csoportok.find(cs => cs.some(p =>
+      p.cegNev === o.cegNev && szamlaszamKulcs_(p.adat.adoszam).slice(0, 8) === adoszam &&
+      Math.abs(p.letrehozva - o.letrehozva) <= 15 * 60 * 1000));
+    if (hova) hova.push(o); else csoportok.push([o]);
+  });
+  csoportok.forEach(cs => cs.sort((a, b) => a.nev.localeCompare(b.nev, 'en', { numeric: true })));
+  return csoportok.sort((a, b) => Math.min(...a.map(o => o.letrehozva)) - Math.min(...b.map(o => o.letrehozva)));
+}
+
+/**
+ * Egy számla oldalankénti adataiból egy (ha a közös Gemini-olvasás nem megy):
+ * minden mezőnél az első kitöltött; dátumnál az első nem gyanús; az összegnél
+ * a legnagyobb (a bruttó végösszeg nagyobb a nettónál és a részösszegeknél).
+ */
+function fotoAdatokOsszevonasa_(adatok, ma) {
+  const ki = {};
+  const mezok = {};
+  adatok.forEach(a => Object.keys(a).forEach(k => { mezok[k] = true; }));
+  Object.keys(mezok).forEach(k => { ki[k] = (adatok.find(a => a[k]) || {})[k] || ''; });
+  ['kelt', 'telj'].forEach(k => {
+    const jo = adatok.map(a => a[k]).filter(Boolean);
+    ki[k] = jo.find(d => !gyanusDatum_(d, ma)) || jo[0] || '';
+  });
+  const osszegek = adatok.map(a => Number(a.brutto)).filter(x => isFinite(x) && x !== 0);
+  ki.brutto = osszegek.length ? osszegek.reduce((m, x) => (Math.abs(x) > Math.abs(m) ? x : m)) : '';
+  return ki;
+}
+
+/** JPEG vagy PNG kép mérete pixelben a fájl fejlécéből ({ w, h }), vagy null. */
+function kepMeret_(bajtok) {
+  const b = (i) => bajtok[i] & 0xff;
+  if (b(0) === 0x89 && b(1) === 0x50 && b(2) === 0x4e && b(3) === 0x47) {
+    return { w: (b(16) << 24 | b(17) << 16 | b(18) << 8 | b(19)) >>> 0, h: (b(20) << 24 | b(21) << 16 | b(22) << 8 | b(23)) >>> 0 };
+  }
+  if (b(0) !== 0xff || b(1) !== 0xd8) return null;
+  let i = 2;
+  while (i + 9 < bajtok.length) {
+    if (b(i) !== 0xff) { i++; continue; }
+    const jel = b(i + 1);
+    if (jel === 0xd8 || jel === 0x01 || (jel >= 0xd0 && jel <= 0xd7)) { i += 2; continue; }
+    const hossz = b(i + 2) << 8 | b(i + 3);
+    // SOF-jelölők (C0–CF), kivéve a C4 (DHT), C8 (JPG) és CC (DAC) jelölőt
+    if (jel >= 0xc0 && jel <= 0xcf && jel !== 0xc4 && jel !== 0xc8 && jel !== 0xcc) {
+      return { w: b(i + 7) << 8 | b(i + 8), h: b(i + 5) << 8 | b(i + 6) };
+    }
+    i += 2 + hossz;
+  }
+  return null;
+}
+
+/**
+ * HTML a fotókból (oldalanként egy kép, A4-re méretezve), a PDF-készítéshez.
+ * oldalak: [{ mime, data (base64), w, h }]. A kép kisebb a lapnál, hogy a
+ * PDF-készítő alapmargóival se csússzon át a következő oldalra.
+ */
+function fotoPdfHtml_(oldalak) {
+  const MAX_W = 180, MAX_H = 250;   // mm
+  const html = oldalak.map((o, i) => {
+    const arany = Math.min(MAX_W / (o.w || 1), MAX_H / (o.h || 1));
+    const w = Math.round((o.w || 1) * arany), h = Math.round((o.h || 1) * arany);
+    const tores = i < oldalak.length - 1 ? 'page-break-after:always;' : '';
+    return '<div style="text-align:center;' + tores + '"><img src="data:' + (o.mime || 'image/jpeg') + ';base64,' +
+           o.data + '" style="width:' + w + 'mm;height:' + h + 'mm"></div>';
+  }).join('');
+  return '<!DOCTYPE html><html><head><meta charset="utf-8"><style>@page{size:A4;margin:10mm}body{margin:0}</style>' +
+         '</head><body>' + html + '</body></html>';
+}
+
+/**
+ * A képek új sorrendje (indexek) a rajtuk olvasott oldalszámok szerint, vagy
+ * null, ha nem egyértelmű (hiányzik, ismétlődik, vagy nem minden képen van).
+ */
+function oldalSorrend_(db, oldalszamok) {
+  const o = Array.isArray(oldalszamok) ? oldalszamok.map(Number) : [];
+  if (o.length !== db || o.some(x => !(x > 0) || Math.round(x) !== x) || new Set(o).size !== db) return null;
+  const sorrend = o.map((x, i) => i).sort((a, b) => o[a] - o[b]);
+  return sorrend.every((x, i) => x === i) ? null : sorrend;
 }
 
 // PDF-szöveg feldolgozása. A magyar számlák elrendezése cégenként más, ezért
