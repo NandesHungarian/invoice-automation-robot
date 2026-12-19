@@ -297,7 +297,7 @@ console.log('Minden teszt rendben.');
   b.tetelek.forEach(t => { t.kategoria = ctx.bankKategoria_(t, ['12121212', '23232323']); });
   assert.equal(b.tetelek.find(t => t.partner === 'NAV SZJA').kategoria, 'adó / járulék / támogatás');
   assert.equal(b.tetelek.find(t => t.kozlemeny === 'BÉR').kategoria, 'bér');
-  assert.equal(b.tetelek.find(t => /tőketörlesztés/.test(t.megnevezes)).kategoria, 'hitel');
+  assert.equal(b.tetelek.find(t => /tőketörlesztés/.test(t.megnevezes)).kategoria, 'folyószámlahitel', 'a hitelkeret mozgása nem kiadás');
 
   const szamlak = [
     { irany: 'Bejövő', szamlaszam: 'SM-2026/5568', brutto: 12700, kelt: '2026-11-10', fizh: '2026-11-18' },
@@ -337,15 +337,20 @@ console.log('Minden teszt rendben.');
     B({ 'Összeg': 5000 }),
     B({ 'Dátum': '2026-10-30', 'Összeg': -635, 'Kategória': 'banki díj' }),
     B({ 'Cég': 'Company A', 'Összeg': -1 }),
+    B({ 'Összeg': -84000000, 'Kategória': 'betét' }),
+    B({ 'Összeg': 30969373, 'Kategória': 'folyószámlahitel' }),
+    B({ 'Összeg': -1377311, 'Kategória': 'folyószámlahitel' }),
+    B({ 'Összeg': -2061260, 'Kategória': 'földbérlet' }),
+    B({ 'Összeg': -12345, 'Kategória': 'kamat' }),
   ], ['Company B Kft.', 'Company A']);
-  const fej = ctx.BANK_HAVI_FEJ || ['Hónap', 'Számlákra fizetve', 'Számla nélküli kiadás', 'Bér', 'Adó, járulék', 'Banki díjak',
-    'Hiteltörlesztés', 'Számlákból befolyt', 'Támogatás, visszatérítés', 'Hitelfelvét', 'Egyéb bevétel'];
+  const fej = Array.from(vm.runInContext('BANK_HAVI_FEJ', ctx));
   const nov = Object.fromEntries(fej.map((n, i) => [n, h[0].sorok[1][i]]));
   assert.equal(h[0].sorok[0][0], '2026-10');
   assert.equal(h[0].sorok[0][5], 635);
-  assert.deepEqual(nov, { 'Hónap': '2026-11', 'Számlákra fizetve': 12700, 'Számla nélküli kiadás': 219030 + 10416354, 'Bér': 214662,
+  assert.deepEqual(nov, { 'Hónap': '2026-11', 'Számlákra fizetve': 12700, 'Számla nélküli kiadás': 219030, 'Bér': 214662,
     'Adó, járulék': 125000, 'Banki díjak': 361 + 1302 + 867 + 1404 + 1329, 'Hiteltörlesztés': 782000, 'Számlákból befolyt': 39425000,
-    'Támogatás, visszatérítés': 25887888, 'Hitelfelvét': 1691868, 'Egyéb bevétel': 5000 });
+    'Támogatás, visszatérítés': 25887888, 'Hitelfelvét': 1691868, 'Egyéb bevétel': 5000,
+    'Földbérlet': 2061260, 'Kamat': 12345, 'Finanszírozás kifizetése': 10416354 }, 'a betét és a folyószámlahitel mozgása nem kiadás, nem bevétel');
   assert.equal(h[1].sorok.length, 1);
   console.log('Banki összesítő-teszt rendben.');
 }
@@ -376,7 +381,7 @@ console.log('Minden teszt rendben.');
 // .STM export (nincs megnevezés): tételkódok alapján
 {
   const t = (kod, partner, kozlemeny) => ({ kod, partner, kozlemeny, megnevezes: '', dijtetel: false });
-  assert.equal(ctx.bankKategoria_(Object.assign(t('12A76', '', ''), { megnevezes: ctx.BANK_KODOK ? ctx.BANK_KODOK['12A76'] : 'Hitelfolyósítás folyószámlahitel' }), []), 'hitel');
+  assert.equal(ctx.bankKategoria_(Object.assign(t('12A76', '', ''), { megnevezes: ctx.BANK_KODOK ? ctx.BANK_KODOK['12A76'] : 'Hitelfolyósítás folyószámlahitel' }), []), 'folyószámlahitel');
   assert.equal(ctx.bankKategoria_(t('12C77', 'Mváros Önk. Minta', '500000000738075'), []), 'adó / járulék / támogatás');
   assert.equal(ctx.bankKategoria_(t('12C77', 'LÁPAFŐ KÖZSÉGI ÖNKORM. PÓTLÉK', '58'), []), 'adó / járulék / támogatás');
   console.log('STM-kategória-teszt rendben.');
@@ -409,10 +414,10 @@ console.log('Minden teszt rendben.');
   ];
   assert.deepEqual(Array.from(ctx.bankDuplikatumok_(idoszak)), [3, 4]);
   // díjak a partner nevével is „banki díj”-ak
-  assert.equal(ctx.szlzKategoria_('2610205829', 'AXIÁL KFT', 'Tranzakciós díjrész', false), 'banki díj');
+  assert.equal(ctx.szlzKategoria_('1000000002', 'MINTA GÉP KFT', 'Tranzakciós díjrész', false), 'banki díj');
   assert.equal(ctx.szlzKategoria_('FeedBC: E001', '', 'GIRO átutalás jutaléka', false), 'banki díj');
-  assert.equal(ctx.szlzKategoria_('2610205829', 'AXIÁL KFT', 'GIRO átutalás terhelése', false), '');
-  assert.equal(ctx.szlzKategoria_('', '', 'Hitelfolyósítás folyószámlahitel', false), 'hitel');
+  assert.equal(ctx.szlzKategoria_('1000000002', 'MINTA GÉP KFT', 'GIRO átutalás terhelése', false), '');
+  assert.equal(ctx.szlzKategoria_('', '', 'Hitelfolyósítás folyószámlahitel', false), 'folyószámlahitel');
   assert.equal(ctx.szlzKategoria_('', 'Társ.bizt.járulék', 'GIRO átutalás terhelése', false), 'adó / járulék / támogatás');
   assert.equal(ctx.szlzKategoria_('426046 UEM PENZVISSZATERITES', 'BASF HUNGARIA KFT.', 'GIRO átutalás jóváírása', false), 'adó / járulék / támogatás');
   console.log('Banki tranzakció (számlázz.hu) teszt rendben.');
@@ -421,7 +426,7 @@ console.log('Minden teszt rendben.');
 
 // ── Kifizetés állapota a banki párokból ─────────────────────────────────
 {
-  assert.equal(JSON.stringify(ctx.kifizetesAllapot_([])), JSON.stringify({ datum: '', allapot: '', jegyzet: '' }));
+  assert.equal(JSON.stringify(ctx.kifizetesAllapot_([])), JSON.stringify({ datum: '', allapot: '', jegyzet: '', elteres: 0 }));
   const egy = ctx.kifizetesAllapot_([{ datum: '2026-10-13', osszeg: 59700, megjegyzes: '' }]);
   assert.equal(egy.allapot, 'kifizetve');
   assert.equal(egy.datum, '2026-10-13');
@@ -601,6 +606,15 @@ Terhelés összege                                                              
   const dupla = ctx.bankDuplikatumok_([sor('2026-10-01', -5, 'k1'), sor('2026-11-30', -5, 'k2'), sor('2026-10-05', -15000000, 'igazolas:x'),
                                         sor('2026-05-28', -9000000, 'igazolas:y')].map(r => ctx.bankDuplaSor_(r, bf)));
   assert.equal(JSON.stringify(dupla), '[2]', 'a kivonat időszakán belüli igazolás kiesik, a májusi marad');
+  // igazolás és számlázz.hu-s tétel ugyanarról az utalásról (kivonat nélkül): a számlázz.hu-s marad
+  const sorok2 = [sor('2026-12-10', -1079500, 'igazolas:t1'), sor('2026-12-10', -1079500, 'szlz:c:1'),
+                  sor('2026-12-10', -127000, 'szlz:c:2'), sor('2026-12-10', -127000, 'szlz:c:3'),
+                  sor('2026-12-11', -55000, 'igazolas:t2'), sor('2026-12-10', -55000, 'szlz:c:4')].map(r => ctx.bankDuplaSor_(r, bf));
+  assert.equal(JSON.stringify(ctx.bankDuplikatumok_(sorok2)), '[0]', 'az igazolás esik ki; két azonos számlázz.hu-s tétel marad; más nap nem dupla');
+  const forditva = [sor('2026-12-10', -1079500, 'szlz:c:1'), sor('2026-12-10', -1079500, 'igazolas:t1')].map(r => ctx.bankDuplaSor_(r, bf));
+  assert.equal(JSON.stringify(ctx.bankDuplikatumok_(forditva)), '[1]', 'később érkező igazolás: nem kerül be');
+  const ketIgazolas = [sor('2026-12-10', -5, 'igazolas:a'), sor('2026-12-10', -5, 'igazolas:b'), sor('2026-12-10', -5, 'szlz:c:9')].map(r => ctx.bankDuplaSor_(r, bf));
+  assert.equal(JSON.stringify(ctx.bankDuplikatumok_(ketIgazolas)), '[0]', 'egy számlázz.hu-s tétel egy igazolást fed le');
   console.log('Banki igazolás teszt rendben.');
 }
 
@@ -645,7 +659,7 @@ Terhelés összege                                                              
   assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Drive', 'Típus': 'egyeb', 'Számlaszám': '', 'Kézzel rendezve': true }), false, 'kézi');
   assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'NAV (számlázz.hu)', 'Típus': 'egyeb', 'Számlaszám': '' }), false);
   assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Gmail', 'Típus': 'egyeb', 'Számlaszám': 'X-1' }), false);
-  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Gmail', 'Típus': '', 'Számlaszám': '' }), false);
+  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Gmail', 'Típus': '', 'Számlaszám': '', 'Kelt': '2026-12-01' }), false);
 
   // Dokumentumhatárok
   const d = (tol, ig) => ({ tol, ig, tipus: 'szamla', megnevezes: 'x' });
@@ -708,4 +722,166 @@ Terhelés összege                                                              
   assert.equal(ctx.tipusKod_('szamla'), 'szamla');
   assert.equal(ctx.tipusKod_(undefined), '');
   console.log('Köteg-szétvágás és nem-számla teszt rendben.');
+}
+
+// ── A táblaátnézés javításai (szintetikus adatok) ──
+{
+  // nem számla: bankkivonat, kifizetési kérelem, IBAN mint „számlaszám”
+  assert.equal(ctx.nemSzamlaIrat_({ szamlaszam: 'HU00000000000000000000000000', brutto: 1 },
+    'Kivonat\nBankszámlakivonat\nNYITÓ EGYENLEG: 1.000\nZÁRÓ EGYENLEG: 2.000'), true);
+  assert.equal(ctx.nemSzamlaIrat_({ szamlaszam: 'ABC-1', kelt: '2026-01-01' }, 'Kivonat\nNyitó egyenleg 5'), true, 'kivonat számlaszámmal is');
+  assert.equal(ctx.nemSzamlaIrat_({ szamlaszam: '1' }, 'Terménytisztítók fejlesztése - Kifizetési kérelem Iratazonosító: 1'), true);
+  assert.equal(ctx.nemSzamlaIrat_({ szamlaszam: 'K26-1', kelt: '2026-11-02' }, 'Számla\nNyitó oldal'), false);
+  assert.equal(ctx.szamlaszamErvenyes_('HU66 7180 0109 1100 1160 0000 0000'), false);
+  assert.equal(ctx.szamlaszamErvenyes_('1'), false);
+  assert.equal(ctx.szamlaszamErvenyes_('X-9'), true);
+  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Gmail', 'Kelt': '', 'Számlaszám': 'HU00000000000000000000000000' }), true, 'kivonatból lett sor');
+  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Gmail', 'Kelt': '', 'Számlaszám': '1' }), true, 'kérelemből lett sor');
+  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'Gmail', 'Kelt': '2026-12-01', 'Számlaszám': '' , 'Típus': '' }), false);
+  assert.equal(ctx.nemSzamlaSor_({ 'Forrás': 'NAV (számlázz.hu)', 'Kelt': '', 'Számlaszám': '' }), false);
+
+  // saját cég neve a partnerlistában nem tanulható félre
+  const pn = ctx.partnerNevek_([{ 'Partner': 'Minta Tervező Kft.', 'Partner adószám': '12121212-2-17', 'Forrás': 'számlázz.hu' }],
+    { '12121212': 'Minta Tervező Kft.' });
+  assert.equal(pn.nevek['12121212'], vm.runInContext('KONFIG', ctx).SAJAT_NEVEK['12121212']);
+  assert.deepEqual(Array.from(pn.javitott), ['12121212']);
+
+  // banki kategóriák
+  const kat = (megnevezes, kozlemeny, partner) => ctx.bankKategoria_({ megnevezes, kozlemeny, partner, dijtetel: false }, []);
+  assert.equal(kat('Betétlekötés', '', ''), 'betét');
+  assert.equal(kat('', 'Folyószámlahitel tőketörlesztés', ''), 'folyószámlahitel', 'kivonatból: a közleményben');
+  assert.equal(kat('Hitelfolyósítás folyószámlahitel', '', ''), 'folyószámlahitel');
+  assert.equal(kat('Meghitelezett tartozás késedelmi kamata', '', ''), 'kamat');
+  assert.equal(kat('GIRO átutalás terhelése', 'Földbérlet  2026 év', 'Minta Jánosné'), 'földbérlet');
+  assert.equal(kat('GIRO átutalás terhelése', 'Földérleti díj 2026.', 'Minta Tibor'), 'földbérlet', 'elírással is');
+  assert.equal(kat('SEPA átutalás terhelése', '', 'Minta Ilona'), 'földbérlet', 'a KONFIG-ban felsorolt partner');
+  assert.equal(kat('', 'Tranzakciós díjrész', 'Minta Ilona'), '', 'a díjsor nem földbérlet');
+  assert.equal(kat('GIRO átutalás terhelése', 'KSZ-2026-1', 'Minta Kft'), '');
+
+  // részletfizetés és kis eltérés
+  const e = (osszeg) => ({ datum: '2026-11-24', osszeg, megjegyzes: 'eltérő összeg: számla 250000 Ft, utalás ' + osszeg + ' Ft' });
+  assert.equal(ctx.kifizetesAllapot_([e(150000), e(100000)], 250000).allapot, 'kifizetve', 'két részletben pontosan');
+  assert.equal(ctx.kifizetesAllapot_([e(150000)], 250000).allapot, 'eltérő összeg', 'az első részlet még kevés');
+  const kicsi = ctx.kifizetesAllapot_([e(95630)], 95208);
+  assert.equal(kicsi.allapot, 'kifizetve'); assert.equal(kicsi.elteres, 422);
+  assert.match(kicsi.jegyzet, /^! Az utalt összeg 422 Ft-tal több/m);
+  assert.equal(ctx.elteresMegjegyzes_(422), '! 422 Ft-tal több ment, mint a számla (kis eltérés, teljesítettnek vettem)');
+  assert.equal(ctx.kifizetesAllapot_([e(90000)], 95208).allapot, 'eltérő összeg', 'nagy eltérés marad');
+  assert.equal(ctx.kifizetesAllapot_([{ datum: '2026-11-24', osszeg: 300, megjegyzes: '' }], 100).allapot, 'kifizetve',
+    'egy utalás több számlát fizet: nem bántjuk');
+
+  // 3. kör: azonos partner, kis eltérés; kártyás vásárlás
+  const szl = [{ irany: 'Bejövő', szamlaszam: '2026/00000001', brutto: 95208, partner: 'Minta Lízing Zrt.', kelt: '2026-10-28', fizh: '2026-11-17' },
+               { irany: 'Bejövő', szamlaszam: 'A/A1/00015', brutto: 22554, partner: 'MINTA KÚT', kelt: '2026-12-08', fizh: '' }];
+  const p3 = ctx.bankParositas_([
+    { datum: '2026-11-09', osszeg: -95630, kozlemeny: 'FV/0000/ 00000 ügyfélkód:1', kategoria: '', partner: 'Minta Lízing Zrt' },
+    { datum: '2026-12-09', osszeg: -22554, kozlemeny: '12345678****0000 MINTA KUT 22554,00 HUF 261208', kategoria: '', partner: '' },
+    { datum: '2026-11-09', osszeg: -95500, kozlemeny: 'x', kategoria: '', partner: 'Más Kft' },
+  ], szl);
+  assert.equal(p3[0].mod, 'kis eltérés'); assert.match(p3[0].megjegyzes, /^eltérő összeg: számla 95208 Ft, utalás 95630 Ft/);
+  assert.equal(p3[1].megjegyzes, 'kártyás fizetés', 'kártyás vásárlás: nem kell ellenőrizni');
+  assert.equal(p3[2].szamlak.length, 0, 'más partner: nincs kis eltérés');
+  const yt = ctx.bankParositas_([{ datum: '2026-11-10', osszeg: -54079, kozlemeny: '12345678****0000SHOP*Szla HUN54079,00', kategoria: '', partner: '' }],
+    [{ irany: 'Bejövő', szamlaszam: '100000000001', brutto: 54079, partner: 'Minta Telekom', kelt: '2026-10-24', fizh: '2026-11-09' }]);
+  assert.equal(yt[0].megjegyzes, 'kártyás fizetés', 'a határidő után pár nappal kártyával fizetett számla');
+  const keso = ctx.bankParositas_([{ datum: '2026-12-20', osszeg: -54079, kozlemeny: '12345678****0000 X', kategoria: '', partner: '' }],
+    [{ irany: 'Bejövő', szamlaszam: '100000000001', brutto: 54079, partner: 'Minta Telekom', kelt: '2026-10-24', fizh: '2026-11-09' }]);
+  assert.match(keso[0].megjegyzes, /^ellenőrizd/, 'hetekkel később: ellenőrizendő marad');
+
+  // szkennelt sor + később megjött NAV-sor
+  const par = ctx.szkenneltNavParok_([
+    { 'Forrás': 'Szkennelt', 'Számlaszám': '1000000001', 'Irány': 'Bejövő', 'Cég': 'H' },
+    { 'Forrás': 'NAV (számlázz.hu)', 'Számlaszám': '1000000001', 'Irány': 'Bejövő', 'Cég': 'H' },
+    { 'Forrás': 'Szkennelt', 'Számlaszám': '777777', 'Irány': 'Bejövő', 'Cég': 'H' },
+  ]);
+  assert.equal(JSON.stringify(par), '[{"szk":0,"nav":1}]');
+  console.log('Táblaátnézés-javítások teszt rendben.');
+}
+
+// ── Magánból fizetett számlák, a két cég elszámolása, fizetési mód a PDF-ből (szintetikus adatok) ──
+{
+  const id = { tol: '2026-10-01', ig: '2026-12-18' };
+  const tet = [{ partner: 'MINTA GÉP KFT', datum: '2026-10-13' }, { partner: 'VETŐ KFT', datum: '2026-11-13' }];
+  const sz = (x) => Object.assign({ irany: 'Bejövő', tipus: 'SZ', brutto: 1000, kelt: '2026-11-18', fizmod: 'egyéb', ado: '99999999', partner: 'Bútorbolt Kft.' }, x);
+  assert.equal(ctx.maganbolFizetett_(sz({}), tet, id), true, 'egyéb, a partner soha nincs a bankban');
+  assert.equal(ctx.maganbolFizetett_(sz({ partner: 'Minta Gép Kft.' }), tet, id), false, 'a partnernek a cég szokott utalni');
+  assert.equal(ctx.maganbolFizetett_(sz({ fizmod: 'bankkártya', partner: 'Minta Gép Kft.' }), tet, id), true, 'kártyás');
+  assert.equal(ctx.maganbolFizetett_(sz({ fizmod: 'finanszírozás' }), tet, id), false);
+  assert.equal(ctx.maganbolFizetett_(sz({ fizmod: 'átutalás' }), tet, id), false);
+  assert.equal(ctx.maganbolFizetett_(sz({ kelt: '2026-07-03', fizmod: 'bankkártya' }), tet, id), false, 'a banki adatok előtti');
+  assert.equal(ctx.maganbolFizetett_(sz({ kelt: '2026-12-16' }), tet, id), false, 'túl friss');
+  assert.equal(ctx.maganbolFizetett_(sz({ ado: '23232323' }), tet, id), false, 'a másik saját cég');
+  assert.equal(ctx.maganbolFizetett_(sz({ tipus: 'D' }), tet, id), false);
+  assert.equal(ctx.maganbolFizetett_(sz({ brutto: 0 }), tet, id), false);
+  assert.equal(ctx.maganbolFizetett_(sz({ szamlaszam: 'A00000001/0001/00001', kelt: '2026-12-15', partner: 'Minta Gép Kft.' }), tet, id), true,
+    'a KONFIG-ban felsorolt számla: friss és ismert partner is');
+  assert.equal(ctx.maganbolFizetett_(sz({ szamlaszam: '', azon: 'scan:00000000000000000000000000000001', kelt: '2026-07-03', fizmod: 'bankkártya' }), tet, id), true,
+    'számlaszám nélküli papírszámla az azonosítójával, a banki adatok előttről is');
+  assert.equal(ctx.maganbolFizetett_(sz({ szamlaszam: '', azon: 'scan:masik', kelt: '2026-07-03', fizmod: 'bankkártya' }), tet, id), false);
+
+  assert.equal(ctx.cegAdoszama_('Company A'), '12121212');
+  const e = ctx.elszamolasAdatok_([
+    { ceg: 'Company A', sorok: [
+      { 'Irány': 'Bejövő', 'Partner adószám': '23232323-2-17', 'Számlaszám': 'B-1', 'Bruttó': 1000000, 'Kifizetés': '' },
+      { 'Irány': 'Bejövő', 'Partner adószám': '23232323-2-17', 'Számlaszám': 'B-0', 'Bruttó': 50, 'Kifizetés': 'kifizetve' },
+      { 'Irány': 'Kimenő', 'Partner adószám': '23232323-2-17', 'Számlaszám': 'A-1', 'Bruttó': 300000 },
+      { 'Irány': 'Bejövő', 'Partner adószám': '99999999-2-11', 'Számlaszám': 'X', 'Bruttó': 6282, 'Kifizetés': 'magánból', 'Pénznem': 'HUF' }] },
+    { ceg: 'Company B Kft.', sorok: [
+      { 'Irány': 'Bejövő', 'Partner adószám': '12121212-2-17', 'Számlaszám': 'A-1', 'Bruttó': 300000, 'Kifizetés': '' },
+      { 'Irány': 'Kimenő', 'Partner adószám': '12121212-2-17', 'Számlaszám': 'B-1', 'Bruttó': 1000000 },
+      { 'Irány': 'Bejövő', 'Partner adószám': 'IE1', 'Számlaszám': 'Y', 'Bruttó': 18, 'Kifizetés': 'magánból', 'Pénznem': 'EUR' }] },
+  ]);
+  assert.equal(e.kozott.length, 3, 'minden számla egyszer, a fizető cég lapjáról');
+  assert.equal(e.nyitott['Company A→Company B Kft.'], 1000000);
+  assert.equal(e.nyitott['Company B Kft.→Company A'], 300000);
+  assert.equal(e.magan.length, 2);
+  assert.equal(e.maganOssz['Company A'], 6282);
+  assert.equal(e.maganOssz['Company B Kft.'], undefined, 'az eurós tétel nincs a forintos összegben');
+
+  // fizetési mód és határidő a PDF szövegéből (pl. finanszírozott vetőmag)
+  const a = ctx.pdfAdatok_('SZÁMLA\nSzállító: Vető Kft.\nAdószám: 99999999-2-03\nVevő: Minta Kft.\nFizetés módja Finanszírozás\n' +
+    'Teljesítés dátuma 2026.10.20\nSzámla kelte 2026.10.22\nFizetési határidő 2027.08.31\nSzámlaszám KSZ-2026-000001\n' +
+    'Számla összesen: 1 014 000,00', ['12121212']);
+  assert.equal(ctx.fizetesiModNorm_(a.fizmod), 'finanszírozás');
+  assert.equal(a.fizh, '2027-08-31');
+  // a két cég közti beszámítás: a kisebb tartozás a nagyobbikból, a legrégebbi számlától
+  const kz = (kulcs, fizeto, brutto, kelt) => ({ kulcs, fizeto, kinek: fizeto === 'A' ? 'B' : 'A', szamlaszam: kulcs, brutto, kelt });
+  const be = ctx.kozottiElszamolas_([kz('B16', 'A', 15326945, '2026-12-13'), kz('B17', 'A', 5930268, '2026-12-13'),
+    kz('B18', 'A', 10872158, '2026-12-13'), kz('A12', 'B', 952500, '2026-12-13'), kz('A13', 'B', 899160, '2026-12-13')], {});
+  assert.equal(be.beszamitas, 1851660);
+  assert.equal(be.allapot.A12.allapot, 'beszámítva'); assert.equal(be.allapot.A13.allapot, 'beszámítva');
+  assert.equal(be.allapot.B16.allapot, 'részben rendezve'); assert.equal(be.allapot.B16.hatralek, 15326945 - 1851660);
+  assert.equal(be.allapot.B17.allapot, ''); assert.equal(be.nyitott['A→B'], 30277711); assert.equal(be.nyitott['B→A'], 0);
+  // később utalás érkezik (a nettó összeg egy része), majd újabb számla
+  const ut = ctx.kozottiElszamolas_([kz('B16', 'A', 15326945, '2026-12-13'), kz('B17', 'A', 5930268, '2026-12-13'),
+    kz('A12', 'B', 952500, '2026-12-13'), kz('A20', 'B', 3000000, '2027-01-05')], { 'A→B': 15000000 });
+  // nyitott A→B: 21 257 213 − 15 000 000 = 6 257 213; B→A: 3 952 500 → beszámítás 3 952 500
+  assert.equal(ut.beszamitas, 3952500);
+  assert.equal(ut.allapot.B16.utalva, 15000000, 'az utalás a legrégebbit rendezi');
+  assert.equal(ut.allapot.B16.allapot, 'beszámítva'); assert.equal(ut.allapot.B16.beszamitva, 326945);
+  assert.equal(ut.allapot.B17.allapot, 'részben rendezve'); assert.equal(ut.allapot.B17.hatralek, 2304713);
+  assert.equal(ut.allapot.A12.allapot, 'beszámítva'); assert.equal(ut.allapot.A20.allapot, 'beszámítva');
+  assert.equal(ut.nyitott['A→B'], 2304713); assert.equal(ut.nyitott['B→A'], 0);
+  const csakUtalas = ctx.kozottiElszamolas_([kz('B1', 'A', 100, '2026-12-01')], { 'A→B': 100 });
+  assert.equal(csakUtalas.allapot.B1.allapot, 'kifizetve');
+  const egyIrany = ctx.kozottiElszamolas_([kz('B1', 'A', 100, '2026-12-01')], {});
+  assert.equal(egyIrany.allapot.B1.allapot, ''); assert.equal(egyIrany.beszamitas, 0);
+  console.log('Magánból fizetett / elszámolás teszt rendben.');
+}
+
+// ── Finanszírozott vásárlás (szintetikus adatok) ──
+{
+  const fsz = (szamlaszam, brutto, kelt) => ({ irany: 'Bejövő', szamlaszam, brutto, partner: 'VETŐ Kft.', kelt, fizh: '2027-08-31', fizmod: 'finanszírozás' });
+  const szamlak = [fsz('KSZ-1', 1014000, '2026-10-22'), fsz('KSZ-2', 110617, '2026-10-28'), fsz('KSZ-3', 1360800, '2026-10-28')];
+  // idei (2026. novemberi) kifizetés: a tavalyi finanszírozásé, a 2027-es határidejű számlákhoz nem nyúl
+  const most = ctx.bankParositas_([{ datum: '2026-11-13', osszeg: -10416354, kozlemeny: 'FINANSZÍROZÁS', kategoria: '', partner: 'VETŐ KFT' }], szamlak);
+  assert.equal(most[0].szamlak.length, 0, 'a tavalyi finanszírozás kifizetése nem a 2027-es számlákat rendezi');
+  // a 2027. augusztusi kifizetés a finanszírozott számlákat rendezi, a maradék (pl. kamat) megjegyzésben
+  const kesobb = ctx.bankParositas_([{ datum: '2027-08-30', osszeg: -2500000, kozlemeny: 'FINANSZÍROZÁS', kategoria: '', partner: 'VETŐ KFT' }], szamlak);
+  assert.equal(kesobb[0].mod, 'finanszírozás');
+  assert.deepEqual(Array.from(kesobb[0].szamlak), [0, 1, 2]);
+  assert.match(kesobb[0].megjegyzes, /^finanszírozás: 14583 Ft nem számlához tartozik/);
+  const kevesebb = ctx.bankParositas_([{ datum: '2027-08-30', osszeg: -1200000, kozlemeny: 'FINANSZÍROZÁS', kategoria: '', partner: 'VETŐ KFT' }], szamlak);
+  assert.deepEqual(Array.from(kevesebb[0].szamlak), [0, 1], 'amíg az összeg kitart, a legrégebbitől');
+  console.log('Finanszírozás teszt rendben.');
 }

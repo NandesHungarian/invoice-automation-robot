@@ -38,7 +38,7 @@ I set three rules for the project:
 | Source | How it gets in | What happens |
 |---|---|---|
 | **szamlazz.hu** | Pushes XML instantly. A Cloudflare Worker receives and acknowledges it. | PDF + XML saved, one row in the log. Includes every invoice reported to the tax authority (NAV), so nothing is missed. |
-| **Gmail** | Checked every hour. | PDF attachments are read with Google's free OCR. Only if a key field is missing does Gemini get the document. The robot works out which company it belongs to, who issued it, the amount and the due date. Private invoices are skipped, and so are contracts, completion certificates and quotes that come with an invoice email. |
+| **Gmail** | Checked every hour. | PDF attachments are read with Google's free OCR. Only if a key field is missing does Gemini get the document. The robot works out which company it belongs to, who issued it, the amount and the due date. Private invoices are skipped, and so are contracts, completion certificates, quotes, bank statements and grant applications that come with an invoice email. |
 | **Paper & phone photos** | Scanned PDFs or photos, by email or dropped into a Drive folder. | Photos are read by Gemini. If an invoice has several pages, the photos are joined into one PDF in page order, even if they were taken back to front. If several documents were scanned into one file (for example proformas, an invoice and bank confirmations from the accountant), Gemini tells where each one starts and the robot cuts the PDF into separate files. |
 
 Everything is filed into Drive as `company / incoming or outgoing / year / month` and gets a row in the invoice log.
@@ -63,10 +63,29 @@ Payment confirmations printed from the netbank and sent by email are recognised 
   and the partner is the same.
 - **Paid on a proforma?** If the reference has a proforma number, the payment is matched to the advance or final
   invoice issued for it later (same partner, same amount).
+- **Paid in parts, or a little off?** Several transfers that add up to the invoice count as paid. A small difference
+  (at most 1% and 2,000 Ft, typical for leasing instalments) from the same partner also counts as paid, and the row
+  gets a "!" note with the difference.
+- **Paid by card?** A card payment with the exact amount within a few days of the invoice is accepted, even though
+  the bank text only shows the masked card number.
+- **Bought on credit?** Seed bought with supplier financing is a cost when the invoice arrives, and it is shown as a
+  deferred payment until the due date. When the financing is paid back, the payment settles those invoices, so the
+  cost is not counted twice.
+- **Not spending at all.** Overdraft drawdowns and repayments and term deposits are moved out of income and spending.
+  Interest and land rent get their own lines.
 - **Not sure?** The row is marked "check this", and a cell note explains what the robot saw in the bank and what to verify.
 - **No invoice expected?** Bank fees, taxes, salaries and loan repayments are categorised automatically.
 
-### 4. Overview: the robot tells you what to do
+### 4. Settlements: private money and the two companies
+
+- **Paid privately.** If a company invoice has no transfer from the company account and it was paid by card or cash
+  (or the supplier never appears in the company's bank), it is marked as paid privately. A separate tab lists these
+  per company, so it is clear how much the company owes the owners.
+- **The two companies invoice each other.** Their invoices are offset against each other: the smaller debt is
+  deducted from the larger one, oldest invoice first, and any transfer between the two companies settles the oldest
+  open invoice. The same tab shows the balance after offsetting, and it updates when new invoices or transfers arrive.
+
+### 5. Overview: the robot tells you what to do
 
 - **One-page finance dashboard** with a company selector: income, spending, open balance, overdue items,
   a list of what to pay. Farming income is seasonal, so income and spending are shown cumulatively from
@@ -132,7 +151,7 @@ Nobody types anything in. People only decide the cases the robot flags for revie
 
 ```
 apps-script/
-  Code.gs           the robot (~3,900 lines)
+  Code.gs           the robot (~4,000 lines)
   pdf-lib.min.js    pdf-lib 1.17.1 (MIT), used to split scanned batches; loaded with a checksum
   Betolto.gs        loader: pulls Code.gs from GitHub so a push deploys it
   appsscript.json   Apps Script manifest (scopes, time zone)

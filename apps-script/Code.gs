@@ -6,7 +6,7 @@
  *
  *  doPost                     receives e-invoices + bank transactions from szamlazz.hu (via the Worker)
  *  gmailCsatolmanyokMentese   hourly: saves invoice PDFs from Gmail, reads them, adds rows to the log
- *  driveFeltoltottek          hourly: picks up PDFs / phone photos dropped into the Drive folder
+ *  driveFeltoltottekFeldolgozasa_  hourly (from the Gmail run): PDFs / phone photos dropped into the Drive folder, scanned batches split
  *  egyeztetes                 matches official (NAV) invoice rows with their PDFs
  *  bankEgyeztetes             matches bank transactions to invoices, categorises the rest
  *  osszesito                  rebuilds the one-page finance dashboard
@@ -61,6 +61,12 @@ const KONFIG = {
   // ezeket kihagyjuk.
   SAJAT_ADOSZAMOK: ['12121212', '23232323'],
 
+  // A saját cégek neve partnerként (a Partnerek lap ezt nem tanulhatja félre).
+  SAJAT_NEVEK: { '12121212': "Company A Kft.", '23232323': 'Company B Kft.' },
+
+  // Akiknek földbérleti díjat fizetünk akkor is, ha a közleményben nem áll „földbérlet”.
+  FOLDBERLET_PARTNEREK: ['Minta Ilona'],
+
   // Saját (nem céges) címek: ha innen jön a levél, az is csak továbbítás —
   // a kiállítót a továbbított részből keressük.
   SAJAT_CIMEK: ['owner@example.com'],
@@ -85,10 +91,18 @@ const KONFIG = {
   GEMINI_MODELLEK: ['gemini-3.5-flash-lite'],
   GEMINI_HAVI_MAX: 50,
 
-  // Kézzel pótolt PDF-ek: számlaszám → a PDF Drive-azonosítója. Ha a NAV-sornál
-  // még nincs PDF, az egyeztetés ezt írja be (egyszeri javításokhoz).
-  // Példa: 'KSZ-2026-000001': '<Drive-fájlazonosító>'. A korábbiak már bekerültek.
-  KEZI_PDF: {},
+
+  // Magánból fizetett számlák, amelyeket a robot magától nem ismer fel (pl. a partnernek
+  // máskor a cég is utalt): számlaszámok, vagy számlaszám nélküli sornál az Azonosító.
+  MAGANBOL_FIZETETT: ['SZ/0000001/00001/00001', 'A00000001/0001/00001',
+                      'scan:00000000000000000000000000000001'],   // példa: számlaszám nélküli papírszámla
+
+  // Kézzel rendezettnek vett számlák: számlaszám → megjegyzés. Az egyeztetés bepipálja
+  // a „Kézzel rendezve” oszlopot, és (ha üres) beírja a megjegyzést. Ha bekerült, törölhető innen.
+  KEZI_RENDEZETT: {},
+
+  // Banki tétel kategóriája a közlemény alapján (ha a Kategória cella üres): közleményrészlet → kategória.
+  BANK_KATEGORIAK: {},
 };
 
 // A Számlanaplóban minden cégnek saját munkalapja van, ezekkel az oszlopokkal.
@@ -436,13 +450,9 @@ function fajlMentese_(mappa, blob) {
  * felveszi a Számlanaplóba („Drive” forrással, az egyeztetés úgy kezeli,
  * mint az e-mailes PDF-eket). Ami nem számla (pl. összesítő, kivonat), a
  * „_Nem számla” mappába kerül; aminél a cég nem egyértelmű, a helyén marad.
- * Óránként az időzítő is futtatja, kézzel is indítható.
+ * Az óránkénti Gmail-futás hívja. Visszaadja, hány új számla került a naplóba;
+ * a kezdet a futás kezdete (időkorláthoz).
  */
-function driveFeltoltottek() {
-  if (driveFeltoltottekFeldolgozasa_(Date.now())) egyeztetes();
-}
-
-/** Visszaadja, hány új számla került a naplóba. A kezdet a futás kezdete (időkorláthoz). */
 function driveFeltoltottekFeldolgozasa_(kezdet) {
   const gyoker = gyoker_();
   const props = PropertiesService.getScriptProperties();
@@ -897,10 +907,19 @@ function emailes_(forras) {
  * vagy nincs számlaszáma, és a Gemini „egyeb”-nek látta, vagy a címe ilyen irat.
  */
 function nemSzamlaIrat_(adat, szoveg) {
-  if (adat.szamlaszam) return false;
+  const eleje = String(szoveg || '').slice(0, 3000);
+  // Bankszámlakivonat (pl. e-mailben továbbítva): a forgalma a Bank lapra a letöltött kivonatból jön.
+  if (/kivonat/i.test(eleje) && /nyitó\s*egyenleg|záró\s*egyenleg/i.test(eleje)) return true;
+  if (szamlaszamErvenyes_(adat.szamlaszam)) return false;
   if (!adat.kelt || adat.tipus === 'egyeb') return true;
-  return /^\s*(teljesítés\s*-?\s*igazolás|(megbízási|vállalkozási|tervezési|adásvételi|keret)?\s*szerződés|árajánlat)\s*$/im
-    .test(String(szoveg || '').slice(0, 3000));
+  return /^\s*(teljesítés\s*-?\s*igazolás|(megbízási|vállalkozási|tervezési|adásvételi|keret)?\s*szerződés|árajánlat|(kifizetési|támogatási)\s+kérelem)\s*$/im
+    .test(eleje) || /(kifizetési|támogatási)\s+kérelem/i.test(eleje.slice(0, 300));
+}
+
+/** Számlaszámnak elfogadható-e: legalább 2 betű/számjegy, és nem bankszámlaszám (IBAN). */
+function szamlaszamErvenyes_(szamlaszam) {
+  const t = String(szamlaszam || '').replace(/\s/g, '');
+  return t.replace(/[^0-9A-Za-z]/g, '').length >= 2 && !/^[A-Z]{2}\d{14,32}$/i.test(t);
 }
 
 /** A Gemini szerinti típus a lap kódjaival (díjbekérő: D, előlegszámla: ES), ahogy a számlázz.hu-s soroknál. */
@@ -908,10 +927,51 @@ function tipusKod_(t) {
   return { dijbekero: 'D', elolegszamla: 'ES' }[t] || t || '';
 }
 
+/**
+ * Szkennelt sor, amelyhez később megjött a NAV-sor (ugyanaz a cég, irány és számlaszám):
+ * párok { szk, nav } (tiszta függvény). A szkennelt sor PDF-je a NAV-sorhoz kerül.
+ */
+function szkenneltNavParok_(sorok) {
+  const norm = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const parok = [], foglalt = {};
+  sorok.forEach((s, i) => {
+    if (s['Forrás'] !== 'Szkennelt' || norm(s['Számlaszám']).length < 5) return;
+    const j = sorok.findIndex((n, k) => !foglalt[k] && k !== i && n['Forrás'] !== 'Szkennelt' && !emailes_(n['Forrás']) &&
+      n['Irány'] === s['Irány'] && n['Cég'] === s['Cég'] && norm(n['Számlaszám']) === norm(s['Számlaszám']));
+    if (j === -1) return;
+    foglalt[j] = true;
+    parok.push({ szk: i, nav: j });
+  });
+  return parok;
+}
+
+/** A szkennelt sorok összevonása a később megjött NAV-sorral: PDF, megjegyzés át; a szkennelt sor az archív lapra. */
+function szkenneltSorokOsszevonasa_(sheet) {
+  const adat = sheet.getDataRange().getValues();
+  const fej = adat[0];
+  const o = (nev) => fej.indexOf(nev) + 1;
+  const sorok = adat.slice(1).map(r => { const x = {}; fej.forEach((n, i) => { x[n] = r[i]; }); return x; });
+  const parok = szkenneltNavParok_(sorok);
+  if (!parok.length) return;
+  const arch = archiv_();
+  parok.forEach(p => {
+    const szk = sorok[p.szk], nav = sorok[p.nav];
+    const navPdf = String(nav['PDF'] || '');
+    if ((!navPdf || navPdf === 'nincs PDF') && szk['PDF']) sheet.getRange(p.nav + 2, o('PDF')).setValue(szk['PDF']);
+    if (o('Megjegyzés') && !nav['Megjegyzés'] && szk['Megjegyzés']) sheet.getRange(p.nav + 2, o('Megjegyzés')).setValue(szk['Megjegyzés']);
+    if (kezi_(szk['Kézzel rendezve']) && o('Kézzel rendezve')) sheet.getRange(p.nav + 2, o('Kézzel rendezve')).setValue(true);
+    osszevonas_(sheet, o, p.nav, nav, szk);
+    sorHozzaadasa_(arch, szk);
+  });
+  const torolt = sorokEltavolitasa_(sheet, parok.map(p => sorok[p.szk]['Azonosító']));
+  if (torolt.length) Logger.log(sheet.getName() + ' – szkennelt sor összevonva a NAV-sorral: ' + torolt.length);
+}
+
 /** Számlaként felvett nem-számla sor: e-mailes vagy Drive-os, „egyeb” típusú, számlaszám nélküli, nem kézi. */
 function nemSzamlaSor_(s) {
-  return emailes_(s['Forrás']) && String(s['Típus']) === 'egyeb' && !String(s['Számlaszám'] || '').trim() &&
-    !kezi_(s['Kézzel rendezve']);
+  if (!emailes_(s['Forrás']) || kezi_(s['Kézzel rendezve']) || szamlaszamErvenyes_(s['Számlaszám'])) return false;
+  // „egyeb” típus, vagy se kelt, se érvényes számlaszám (pl. bankkivonat, kifizetési kérelem)
+  return String(s['Típus']) === 'egyeb' || !s['Kelt'];
 }
 
 /**
@@ -932,9 +992,23 @@ function nemSzamlaSorokRendezese_(sheet) {
       Logger.log('A PDF nem került át a _Nem számla mappába (' + s['Partner'] + '): ' + err);
     }
   });
-  const torolt = sorokEltavolitasa_(sheet, sorok.map(s => s['Azonosító']));
-  sorok.filter(s => torolt.indexOf(s['Azonosító']) !== -1).forEach(s => Logger.log(
+  const torolt = sorok.filter(s => sorokEltavolitasa_(sheet, [s['Azonosító']]).length);
+  torolt.forEach(s => Logger.log(
     'Nem számla, kivettem a számlák közül (PDF: Számlák/_Nem számla): ' + sheet.getName() + ' – ' + s['Partner']));
+  // A Partnerek lapon az ezekből tanult név is törlődik, ha más sor nem hivatkozik az adószámra.
+  const adoszamok = torolt.map(s => adoszamKulcs_(s['Partner adószám'])).filter(Boolean);
+  if (!adoszamok.length) return;
+  const maradt = {};
+  lapok_().forEach(l => {
+    const a = l.getDataRange().getValues();
+    const c = a[0].indexOf('Partner adószám');
+    if (c !== -1) a.slice(1).forEach(r => { const k = adoszamKulcs_(r[c]); if (k) maradt[k] = true; });
+  });
+  const pLap = partnerLap_();
+  const pAdat = pLap.getDataRange().getValues();
+  for (let i = pAdat.length - 1; i >= 1; i--) {
+    if (adoszamok.indexOf(String(pAdat[i][0])) !== -1 && !maradt[String(pAdat[i][0])]) pLap.deleteRow(i + 1);
+  }
 }
 
 /**
@@ -1235,119 +1309,6 @@ function cegMappaNevbol_(nev) {
 
 // ── Egyeztetés: NAV-os sorok ↔ e-mailben jött PDF-ek ─────────────────────
 
-/**
- * Minden NAV-ból (számlázz.hu-n át) jött bejövő számlához megkeresi az
- * e-mailben érkezett PDF-et: előbb számlaszám, aztán kiállító adószám +
- * bruttó összeg alapján. Kézzel is futtatható.
- */
-/**
- * Egyszeri javítás a korábban rögzített sorokra (kézzel kell futtatni): a
- * számkódolt ékezetes nevek (pl. „Cz&#233;kus”) dekódolása a táblázatban és a
- * PDF/XML fájlnevekben, „Ft” → „HUF”, a NAV-os 2099-12-31 határidő törlése.
- * Többször is futtatható, a rendben lévő sorokhoz nem nyúl.
- */
-function regiSorokJavitasa() {
-  lapok_().forEach(regiSorokJavitasaLapon_);
-}
-
-function regiSorokJavitasaLapon_(sheet) {
-  const adat = sheet.getDataRange().getValues();
-  const fej = adat[0];
-  const o = (nev) => fej.indexOf(nev);
-  const szoveg = (v) => (v instanceof Date ? Utilities.formatDate(v, 'Europe/Budapest', 'yyyy-MM-dd') : String(v || ''));
-  const fajlId = (url) => (/\/d\/([^/?]+)/.exec(String(url || '')) || [])[1];
-  let javitott = 0;
-
-  adat.slice(1).forEach((r, i) => {
-    const sor = i + 2;
-    const regiPartner = String(r[o('Partner')] || '');
-    const partner = xmlDecode_(regiPartner);
-    const penznem = String(r[o('Pénznem')] || '').replace(/^Ft$/i, 'HUF');
-    const fizh = szoveg(r[o('Fizetési határidő')]) === '2099-12-31' ? '' : r[o('Fizetési határidő')];
-    let valtozott = false;
-
-    if (partner !== regiPartner) {
-      sheet.getRange(sor, o('Partner') + 1).setValue(partner);
-      valtozott = true;
-      if (r[o('Forrás')] !== 'Gmail') {
-        const datum = honapDatum_(szoveg(r[o('Teljesítés')]), szoveg(r[o('Kelt')]), szoveg(r[o('Rögzítve')]));
-        const nev = fajlnev_(datum, partner, r[o('Bruttó')], penznem || 'HUF', String(r[o('Számlaszám')] || ''));
-        [['PDF', '.pdf'], ['XML', '.xml']].forEach(([oszlop, kit]) => {
-          const id = fajlId(r[o(oszlop)]);
-          if (id) DriveApp.getFileById(id).setName(nev + kit);
-        });
-      }
-    }
-    if (penznem !== String(r[o('Pénznem')] || '')) { sheet.getRange(sor, o('Pénznem') + 1).setValue(penznem); valtozott = true; }
-    if (fizh !== r[o('Fizetési határidő')]) { sheet.getRange(sor, o('Fizetési határidő') + 1).setValue(fizh); valtozott = true; }
-    // Fizetési mód a mentett számlázz.hu-XML-ből (pl. a Vetomag „Finanszírozás” számláinál).
-    if (!r[o('Fizetési mód')] && fajlId(r[o('XML')])) {
-      const fizmod = kinyer_(DriveApp.getFileById(fajlId(r[o('XML')])).getBlob().getDataAsString('UTF-8')).fizmod;
-      if (fizmod) { sheet.getRange(sor, o('Fizetési mód') + 1).setValue(fizmod); valtozott = true; }
-    }
-    if (valtozott) javitott++;
-  });
-  Logger.log(sheet.getName() + ' – javított sorok: ' + javitott);
-}
-
-/**
- * A már bent lévő e-mailes sorok újraolvasása (kézzel kell futtatni, pl. a
- * kiolvasó javítása után): minden e-mailes sor PDF-jét újra
- * szövegfelismerteti, és ahol most talál adatot, azzal felülírja a robot
- * korábbi értékét. A felismert szövegeket a Számlák mappába menti
- * („_ocr-szovegek.txt”), hogy egy rosszul olvasott számla javítható legyen.
- * Többször is futtatható.
- */
-function gmailSorokUjraolvasasa() {
-  const naplo = [];
-  let javitott = 0;
-  lapok_().forEach(sheet => { javitott += gmailSorokUjraolvasasaLapon_(sheet, naplo); });
-
-  const nev = '_ocr-szovegek.txt';
-  const meglevo = gyoker_().getFilesByName(nev);
-  if (meglevo.hasNext()) meglevo.next().setContent(naplo.join('\n\n'));
-  else gyoker_().createFile(nev, naplo.join('\n\n'), MimeType.PLAIN_TEXT);
-  Logger.log('Újraolvasott e-mailes PDF-ek: ' + naplo.length + ', javított sorok: ' + javitott);
-  egyeztetes();
-}
-
-function gmailSorokUjraolvasasaLapon_(sheet, naplo) {
-  const adat = sheet.getDataRange().getValues();
-  const fej = adat[0];
-  const o = (nev) => fej.indexOf(nev);
-  const fajlId = (url) => (/\/d\/([^/?]+)/.exec(String(url || '')) || [])[1];
-  const szoveg = (v) => (v instanceof Date ? Utilities.formatDate(v, 'Europe/Budapest', 'yyyy-MM-dd') : String(v));
-  const mezok = { 'Kelt': 'kelt', 'Teljesítés': 'telj', 'Fizetési határidő': 'fizh', 'Számlaszám': 'szamlaszam',
-                  'Bruttó': 'brutto', 'Pénznem': 'penznem', 'Partner adószám': 'adoszam', 'Partner': 'kiallito',
-                  'Típus': 'tipus', 'Fizetési mód': 'fizmod' };
-  let javitott = 0;
-
-  adat.slice(1).forEach((r, i) => {
-    const id = fajlId(r[o('PDF')]);
-    if (r[o('Forrás')] !== 'Gmail' || !id) return;
-    let uj;
-    try {
-      const fajl = DriveApp.getFileById(id);
-      const olvasas = szamlaOlvasas_(fajl.getBlob());
-      naplo.push('=== ' + sheet.getName() + ', ' + (i + 2) + '. sor (' + olvasas.forras + '): ' + fajl.getName() + ' ===\n' + olvasas.szoveg);
-      uj = olvasas.adat;
-    } catch (err) {
-      Logger.log('Nem sikerült újraolvasni (' + (i + 2) + '. sor): ' + err);
-      return;
-    }
-    let valtozott = false;
-    Object.keys(mezok).forEach(m => {
-      const ertek = uj[mezok[m]];
-      if (ertek !== undefined && ertek !== '' && String(ertek) !== szoveg(r[o(m)])) {
-        sheet.getRange(i + 2, o(m) + 1).setValue(ertek);
-        valtozott = true;
-      }
-    });
-    if (valtozott) javitott++;
-  });
-  return javitott;
-}
-
 function egyeztetes() {
   if (zarral_(egyeztetes_, 60000) === null) Logger.log('Az egyeztetés most kimaradt.');
 }
@@ -1355,12 +1316,21 @@ function egyeztetes() {
 function egyeztetes_() {
   let t = Date.now();
   const ido = (mi) => { Logger.log(mi + ': ' + Math.round((Date.now() - t) / 1000) + ' mp'); t = Date.now(); };
-  lapok_().forEach(sheet => { nemSzamlaSorokRendezese_(sheet); adattisztitas_(sheet); egyeztetesLapon_(sheet); });
+  const potlasKeret = { db: 5 };   // futásonként legfeljebb ennyi PDF-et olvasunk el a pótláshoz
+  lapok_().forEach(sheet => {
+    nemSzamlaSorokRendezese_(sheet);
+    szkenneltSorokOsszevonasa_(sheet);
+    keziRendezes_(sheet);
+    try { navAdatPotlas_(sheet, potlasKeret); } catch (err) { Logger.log('Fizetési mód pótlása nem sikerült (' + sheet.getName() + '): ' + err); }
+    adattisztitas_(sheet);
+    egyeztetesLapon_(sheet);
+  });
   ido('Egyeztetés a lapokon');
   partnerNevekEgysegesitese();
   ido('Partnernevek');
   try {
     bankEgyeztetes();
+    kozottiElszamolasAlkalmazasa_();
   } catch (err) {
     Logger.log('Banki egyeztetés nem sikerült: ' + err);
   }
@@ -1379,151 +1349,16 @@ function egyeztetes_() {
   } catch (err) {
     Logger.log('A Hiányzó PDF-ek lap nem frissült: ' + err);
   }
+  try {
+    elszamolasokLap_();
+  } catch (err) {
+    Logger.log('Az Elszámolások lap nem frissült: ' + err);
+  }
   ido('Formázás');
   return true;
 }
 
 // ── Szkennelt számlák (Számlák/_Beolvasott) ──────────────────────────────
-
-/**
- * Egy szkennelt köteg feldolgozása (kézzel kell futtatni). A Számlák/
- * _Beolvasott mappában: dokumentumonként szétvágott PDF-ek (vagy ezek
- * .zip-ben) és egy _lista.json, ami megmondja, melyik fájl melyik cégé és mi
- * a teendő vele:
- *   csatol  – a meglévő (NAV-os) sorhoz kerül a PDF linkje,
- *   meglevo – a sornak már van PDF-je; a szkennelt példány csak a mappába kerül,
- *   uj      – új sor a megadott adatokkal (Forrás: „Szkennelt”),
- *   egyeb   – nem céges / kézzel kell dönteni; a fájl a mappában marad.
- * A fájlokat a cég Bejövő (vagy Kimenő)/év/hó mappájába teszi. Ami kész,
- * azt megjegyzi, így többször is futtatható.
- */
-function beolvasottFeldolgozasa() {
-  const props = PropertiesService.getScriptProperties();
-  const mappa = utvonal_(gyoker_(), ['_Beolvasott']);
-  // .zip csomagok kicsomagolása
-  const zipek = mappa.getFiles();
-  while (zipek.hasNext()) {
-    const z = zipek.next();
-    if (!/\.zip$/i.test(z.getName())) continue;
-    Utilities.unzip(z.getBlob().setContentType('application/zip')).forEach(b => {
-      if (!mappa.getFilesByName(b.getName()).hasNext()) mappa.createFile(b);
-    });
-    z.setTrashed(true);
-  }
-  const listaFajl = mappa.getFilesByName('_lista.json');
-  if (!listaFajl.hasNext()) { Logger.log('Nincs _lista.json a _Beolvasott mappában.'); return; }
-  const lista = JSON.parse(listaFajl.next().getBlob().getDataAsString('UTF-8'));
-  const kesz = JSON.parse(props.getProperty('BEOLVASOTT_KESZ') || '{}');
-  const norm = (s) => String(s || '').toUpperCase().replace(/O/g, '0').replace(/[^A-Z0-9]/g, '');
-  const stat = { csatolt: 0, uj: 0, meglevo: 0, kezzel: 0, hiba: 0 };
-
-  lista.forEach(e => {
-    if (kesz[e.fajl]) return;
-    const fajlok = mappa.getFilesByName(e.fajl);
-    if (!fajlok.hasNext()) { Logger.log('Hiányzó fájl: ' + e.fajl); stat.hiba++; return; }
-    const fajl = fajlok.next();
-    if (e.muvelet === 'egyeb') {
-      Logger.log('Kézzel kell dönteni: ' + e.fajl + (e.megjegyzes ? ' – ' + e.megjegyzes : ''));
-      stat.kezzel++; kesz[e.fajl] = true; return;
-    }
-    const sheet = lap_(e.ceg);
-    const adat = sheet.getDataRange().getValues();
-    const fej = adat[0];
-    const o = (n) => fej.indexOf(n);
-    const irany = (e.adatok && e.adatok['Irány']) || 'Bejövő';
-    const j = norm(e.szamlaszam) ? adat.slice(1).findIndex(r => norm(r[o('Számlaszám')]) === norm(e.szamlaszam) && r[o('Irány')] === irany) : -1;
-    if (e.muvelet === 'csatol' && j === -1) {
-      Logger.log('Nem találom a sort ehhez: ' + e.fajl + ' (' + e.szamlaszam + ') – a fájl a mappában marad.');
-      stat.hiba++; return;
-    }
-    const datum = e.datum || Utilities.formatDate(new Date(), 'Europe/Budapest', 'yyyy-MM-dd');
-    fajl.moveTo(utvonal_(cegMappaNevbol_(e.ceg), [irany, datum.slice(0, 4), datum.slice(5, 7)]));
-    const url = fajl.getUrl();
-
-    if (j !== -1) {
-      const pdf = String(adat[j + 1][o('PDF')] || '');
-      if (!pdf || pdf === 'nincs PDF') { sheet.getRange(j + 2, o('PDF') + 1).setValue(url); stat.csatolt++; }
-      else stat.meglevo++;
-    } else if (e.muvelet === 'uj') {
-      sorHozzaadasa_(sheet, Object.assign({ 'Irány': irany, 'Pénznem': 'HUF' }, e.adatok || {}, {
-        'Számlaszám': e.szamlaszam, 'PDF': url, 'Forrás': 'Szkennelt', 'Cég': e.ceg, 'Rögzítve': new Date(),
-        'Egyeztetés': e.megjegyzes || 'szkennelt (NAV-ban nincs)',
-        'Azonosító': 'scan:' + md5_(fajl.getBlob().getBytes()),
-      }));
-      stat.uj++;
-    } else {
-      stat.meglevo++;
-    }
-    kesz[e.fajl] = true;
-  });
-  props.setProperty('BEOLVASOTT_KESZ', JSON.stringify(kesz));
-  Logger.log('Szkennelt számlák – PDF a meglévő sorhoz: ' + stat.csatolt + ', új sor: ' + stat.uj +
-             ', már volt PDF-je: ' + stat.meglevo + ', kézzel kell dönteni: ' + stat.kezzel + ', hiba: ' + stat.hiba);
-  egyeztetes();
-}
-
-/**
- * Helyreállítás (kézzel kell futtatni, többször is futtatható):
- *  1. az üres Kelt / Teljesítés / Fizetési határidő mezőket a mentett
- *     számlázz.hu/NAV XML-ből tölti vissza,
- *  2. az üres „Rögzítve” mezőt az iktatószám dátumából (SZR-ÉÉÉÉHHNN-…),
- *  3. a szkennelt köteg „új” sorai közül azokat, amelyek nincsenek a cég
- *     lapján, újra felveszi (a PDF-et név szerint megkeresi a Drive-on).
- */
-function helyreallitas() {
-  const fajlId = (url) => (/\/d\/([^/?]+)/.exec(String(url || '')) || [])[1];
-  let datum = 0, rogzitve = 0, ujSor = 0;
-  lapok_().forEach(sheet => {
-    const adat = sheet.getDataRange().getValues();
-    const fej = adat[0];
-    const o = (n) => fej.indexOf(n);
-    adat.slice(1).forEach((r, i) => {
-      const ures = ['Kelt', 'Teljesítés', 'Fizetési határidő'].filter(m => o(m) !== -1 && !r[o(m)]);
-      const id = fajlId(r[o('XML')]);
-      if (ures.length && id) {
-        try {
-          const meta = kinyer_(DriveApp.getFileById(id).getBlob().getDataAsString('UTF-8'));
-          const ertek = { 'Kelt': meta.kelt, 'Teljesítés': meta.telj, 'Fizetési határidő': meta.fizh };
-          ures.forEach(m => { if (ertek[m]) { sheet.getRange(i + 2, o(m) + 1).setValue(ertek[m]); datum++; } });
-        } catch (err) {
-          Logger.log('XML nem olvasható (' + sheet.getName() + ', ' + (i + 2) + '. sor): ' + err);
-        }
-      }
-      const ikt = /SZR-(\d{4})(\d{2})(\d{2})/.exec(String(r[o('Iktatószám')] || ''));
-      if (o('Rögzítve') !== -1 && !r[o('Rögzítve')] && ikt) {
-        sheet.getRange(i + 2, o('Rögzítve') + 1).setValue(ikt[1] + '-' + ikt[2] + '-' + ikt[3]);
-        rogzitve++;
-      }
-    });
-  });
-
-  // szkennelt „új” sorok pótlása
-  const listaFajl = utvonal_(gyoker_(), ['_Beolvasott']).getFilesByName('_lista.json');
-  if (listaFajl.hasNext()) {
-    const lista = JSON.parse(listaFajl.next().getBlob().getDataAsString('UTF-8'));
-    const norm = (s) => String(s || '').toUpperCase().replace(/O/g, '0').replace(/[^A-Z0-9]/g, '');
-    lista.filter(e => e.muvelet === 'uj').forEach(e => {
-      const sheet = lap_(e.ceg);
-      const adat = sheet.getDataRange().getValues();
-      const fej = adat[0];
-      const marVan = adat.slice(1).some(r =>
-        (norm(e.szamlaszam) && norm(r[fej.indexOf('Számlaszám')]) === norm(e.szamlaszam)) ||
-        String(r[fej.indexOf('PDF')] || '').indexOf(e.fajl) !== -1);
-      if (marVan) return;
-      const talalat = DriveApp.getFilesByName(e.fajl);
-      if (!talalat.hasNext()) { Logger.log('Nem találom a fájlt: ' + e.fajl); return; }
-      const fajl = talalat.next();
-      if (adat.slice(1).some(r => String(r[fej.indexOf('PDF')] || '') === fajl.getUrl())) return;
-      sorHozzaadasa_(sheet, Object.assign({ 'Irány': 'Bejövő', 'Pénznem': 'HUF' }, e.adatok || {}, {
-        'Számlaszám': e.szamlaszam, 'PDF': fajl.getUrl(), 'Forrás': 'Szkennelt', 'Cég': e.ceg, 'Rögzítve': new Date(),
-        'Egyeztetés': e.megjegyzes || 'szkennelt (NAV-ban nincs)', 'Azonosító': 'scan:' + md5_(fajl.getBlob().getBytes()),
-      }));
-      ujSor++;
-    });
-  }
-  Logger.log('Helyreállítás – visszatöltött dátum: ' + datum + ', rögzítés dátuma: ' + rogzitve + ', pótolt szkennelt sor: ' + ujSor);
-  egyeztetes();
-}
 
 // ── Banki egyeztetés (MBH számlatörténet a Számlák/_Bank mappából) ────────
 
@@ -1688,6 +1523,7 @@ function bankDuplaSor_(r, bf) {
   return {
     ceg: r[bf('Cég')], datum: isoDatum_(r[bf('Dátum')]), osszeg: Number(r[bf('Összeg')]) || 0,
     dij: Number(r[bf('Banki díj')]) || 0, szlz: /^(szlz|igazolas):/.test(String(r[bf('Kulcs')])),
+    igazolas: /^igazolas:/.test(String(r[bf('Kulcs')])),
   };
 }
 
@@ -1716,6 +1552,21 @@ function bankDuplikatumok_(sorok) {
     if (sz && s.datum > sz.tol && s.datum < sz.ig) { ki.push(i); return; }
     const k = s.ceg + '|' + s.datum + '|' + Math.round(s.osszeg);
     if (keszlet[k]) { keszlet[k]--; ki.push(i); }
+  });
+  // Ugyanaz az utalás banki igazolásból és a számlázz.hu-ról is (ugyanaz a cég, nap és
+  // összeg): a számlázz.hu-s marad (abban több adat van), az igazolás sora kiesik.
+  const kiesett = {};
+  ki.forEach(i => { kiesett[i] = true; });
+  const feed = {};
+  sorok.forEach((s, i) => {
+    if (!s.szlz || s.igazolas || kiesett[i]) return;
+    const k = s.ceg + '|' + s.datum + '|' + Math.round(s.osszeg);
+    feed[k] = (feed[k] || 0) + 1;
+  });
+  sorok.forEach((s, i) => {
+    if (!s.igazolas || kiesett[i]) return;
+    const k = s.ceg + '|' + s.datum + '|' + Math.round(s.osszeg);
+    if (feed[k]) { feed[k]--; ki.push(i); }
   });
   return ki;
 }
@@ -1764,7 +1615,7 @@ function bankEgyeztetes() {
   // A számlázz.hu-tól jött tételek közül azok, amelyek a kivonatból is bekerültek, törlődnek (alulról felfelé)
   const dupla = bankDuplikatumok_(bank.getRange(2, 1, bank.getLastRow() - 1, BANK_OSZLOPOK.length).getValues().map(r => bankDuplaSor_(r, bf)));
   dupla.sort((a, b) => b - a).forEach(i => bank.deleteRow(i + 2));
-  if (dupla.length) Logger.log('Kivonatban is meglévő számlázz.hu-s banki tételek törölve: ' + dupla.length);
+  if (dupla.length) Logger.log('Kétszer bekerült banki tételek törölve (a kivonat, ill. a számlázz.hu-s sor maradt): ' + dupla.length);
   if (bank.getLastRow() < 2) return;
   bank.getRange(2, 1, bank.getLastRow() - 1, BANK_OSZLOPOK.length).sort({ column: bf('Dátum') + 1, ascending: true });
   szuro_(bank);
@@ -1776,10 +1627,20 @@ function bankEgyeztetes() {
     const adat = bank.getRange(2, 1, n, BANK_OSZLOPOK.length).getValues();
     const kat = adat.map(r => [r[bf('Kategória')]]);
     let valt = 0;
+    // Az újabb kategóriák (kamat, folyószámlahitel, betét, földbérlet) a korábbi automatikus
+    // értéket („hitel”, „banki díj”, üres) minden sornál felülírják; a kézzel beírt kategória marad.
+    const ujabb = ['kamat', 'folyószámlahitel', 'betét', 'földbérlet'];
     adat.forEach((r, i) => {
-      if (r[bf('Fájl')] !== 'számlázz.hu' || String(r[bf('Kategória')] || '') !== '') return;
-      const uj = szlzKategoria_(String(r[bf('Közlemény')] || ''), String(r[bf('Partner')] || ''), String(r[bf('Banki megnevezés')] || ''), false);
-      if (uj) { kat[i] = [uj]; valt++; }
+      const regi = String(r[bf('Kategória')] || '');
+      const kozl = String(r[bf('Közlemény')] || '');
+      const konfigKat = Object.keys(KONFIG.BANK_KATEGORIAK || {}).find(k => kozl.indexOf(k) !== -1);
+      if (konfigKat && regi === '' && !/díj|jutalék/i.test(String(r[bf('Banki megnevezés')] || ''))) {
+        kat[i] = [KONFIG.BANK_KATEGORIAK[konfigKat]]; valt++; return;
+      }
+      const uj = szlzKategoria_(kozl, String(r[bf('Partner')] || ''), String(r[bf('Banki megnevezés')] || ''), false);
+      const ures = r[bf('Fájl')] === 'számlázz.hu' && regi === '';
+      const felulir = ujabb.indexOf(uj) !== -1 && uj !== regi && (regi === '' || (['hitel', 'banki díj'].indexOf(regi) !== -1 && uj !== 'földbérlet'));
+      if (uj && (ures || felulir)) { kat[i] = [uj]; valt++; }
     });
     if (valt) bank.getRange(2, bf('Kategória') + 1, n, 1).setValues(kat);
   }
@@ -1794,6 +1655,8 @@ function bankEgyeztetes() {
     const szamlak = adat.slice(1).map(r => ({
       irany: r[o('Irány')], szamlaszam: String(r[o('Számlaszám')]), brutto: r[o('Bruttó')], tipus: r[o('Típus')], partner: String(r[o('Partner')] || ''),
       kelt: isoDatum_(r[o('Kelt')]), fizh: isoDatum_(r[o('Fizetési határidő')]),
+      fizmod: fizetesiModNorm_(r[o('Fizetési mód')]), ado: adoszamKulcs_(r[o('Partner adószám')]), kezi: kezi_(r[o('Kézzel rendezve')]),
+      azon: String(r[o('Azonosító')] || ''),
     }));
     const indexek = bAdat.map((r, i) => i).filter(i => bAdat[i][bf('Cég')] === sheet.getName());
     const tetelek = indexek.map(i => ({
@@ -1812,25 +1675,62 @@ function bankEgyeztetes() {
     });
     const f = o('Fizetve'), a = o('Kifizetés');
     if (f === -1) return;
-    // A részletek buborékként (jegyzet) a Kifizetés cellán; a Fizetve cellán
-    // korábban hagyott jegyzetet töröljük.
+    // A részletek buborékként (jegyzet) a Kifizetés cellán.
     const jc = a !== -1 ? a : f;
     const jegyzetek = sheet.getRange(1, jc + 1, adat.length, 1).getNotes();
-    const regiJegyzet = jc !== f ? sheet.getRange(1, f + 1, adat.length, 1).getNotes() : null;
+    const mj = o('Megjegyzés');
+    const bankNapok = tetelek.map(t => t.datum).filter(Boolean).sort();
+    const bankIdoszak = { tol: bankNapok[0] || '', ig: bankNapok[bankNapok.length - 1] || '' };
     fizetve.forEach((lista, j) => {
-      const k = kifizetesAllapot_(lista);
       const r = adat[j + 1];
-      // a régi, szöveges „2026-10-13 ? (…)” alakot is lecseréljük
-      if (k.datum !== isoDatum_(r[f]) || (typeof r[f] === 'string' && r[f] !== '')) {
+      let k = kifizetesAllapot_(lista, r[o('Bruttó')]);
+      // Finanszírozott vásárlás: a fizetés el van halasztva a határidőig (jövőbeli fizetés).
+      if (!k.allapot && !szamlak[j].kezi && /finansz/.test(szamlak[j].fizmod || '') && szamlak[j].irany === 'Bejövő') {
+        k = { datum: '', allapot: 'elhatárolt', elteres: 0, jegyzet: 'Finanszírozott vásárlás: a fizetés el van halasztva' +
+              (szamlak[j].fizh ? ' eddig: ' + szamlak[j].fizh.replace(/-/g, '.') : '') +
+              '. Akkor lesz kifizetett, amikor a finanszírozás kifizetése megérkezik a bankba.' };
+      }
+      // Kézzel rendezett: az állapot ezt mutassa (a banki részletek a jegyzetben maradnak).
+      if (szamlak[j].kezi && k.allapot !== 'kifizetve') k = Object.assign({}, k, { allapot: 'kézzel rendezve' });
+      // Nincs utalás a cég számláján, és a fizetési mód / a partner alapján magánból fizették.
+      if (!k.allapot && maganbolFizetett_(szamlak[j], tetelek, bankIdoszak)) {
+        k = { datum: '', allapot: 'magánból', elteres: 0,
+              jegyzet: 'A cég bankszámláján nincs hozzá utalás, ezért magánból fizetettnek vettem (fizetési mód: ' +
+                       (szamlak[j].fizmod || 'nincs megadva') + '). Az Elszámolások lapon a cég tartozásaként látszik.' };
+      }
+      // „!” a Megjegyzésben a kis eltéréssel teljesítettnek vett számlánál; a kézi megjegyzéshez nem nyúlunk.
+      if (mj !== -1) {
+        const regiMegj = String(r[mj] || ''), ujMegj = elteresMegjegyzes_(k.elteres);
+        if ((regiMegj === '' || /^! /.test(regiMegj)) && regiMegj !== ujMegj) sheet.getRange(j + 2, mj + 1).setValue(ujMegj);
+      }
+      if (k.datum !== isoDatum_(r[f])) {
         sheet.getRange(j + 2, f + 1).setValue(k.datum ? new Date(Number(k.datum.slice(0, 4)), Number(k.datum.slice(5, 7)) - 1, Number(k.datum.slice(8, 10))) : '');
       }
       if (a !== -1 && k.allapot !== String(r[a] || '')) sheet.getRange(j + 2, a + 1).setValue(k.allapot);
       if (k.jegyzet !== String(jegyzetek[j + 1][0] || '')) sheet.getRange(j + 2, jc + 1).setNote(k.jegyzet);
-      if (regiJegyzet && regiJegyzet[j + 1][0]) sheet.getRange(j + 2, f + 1).setNote('');
     });
   });
   bank.getRange(2, bf('Számla') + 1, parosEredmeny.length, 3).setValues(parosEredmeny);
   bank.getRange(2, bf('Összeg') + 1, bAdat.length, 2).setNumberFormat('#,##0" Ft";-#,##0" Ft"');
+}
+
+/**
+ * Magánból (a tulajdonos kártyájával, készpénzzel) fizetett céges számla-e: bejövő, nem díjbekérő,
+ * nem a másik saját cégtől jött, nincs hozzá utalás, a kelt a banki adatok időszakában van (és
+ * legalább 5 napja), és vagy kártyás/készpénzes, vagy („egyéb”/üres fizetési módnál) a partner
+ * soha nem szerepel a cég bankszámláján. Tiszta függvény.
+ */
+function maganbolFizetett_(s, tetelek, idoszak) {
+  if (!s || s.irany !== 'Bejövő' || s.tipus === 'D' || s.kezi || !Number(s.brutto)) return false;
+  const kezzel = KONFIG.MAGANBOL_FIZETETT || [];
+  if ((s.szamlaszam && kezzel.indexOf(String(s.szamlaszam).trim()) !== -1) || (s.azon && kezzel.indexOf(String(s.azon)) !== -1)) return true;
+  if (!s.kelt) return false;
+  if ((KONFIG.SAJAT_ADOSZAMOK || []).indexOf(s.ado) !== -1) return false;
+  if (!idoszak.tol || s.kelt < idoszak.tol || s.kelt > napokkal_(idoszak.ig, -5)) return false;
+  const mod = s.fizmod || '';
+  if (mod === 'bankkártya' || mod === 'készpénz') return true;
+  if (mod !== '' && mod !== 'egyéb') return false;
+  return !tetelek.some(t => t.partner && partnerEgyezik_(t.partner, s.partner));
 }
 
 /**
@@ -1839,12 +1739,21 @@ function bankEgyeztetes() {
  * cella jegyzetébe. Az „ellenőrizd” csak valószínű pár (más hivatkozás áll a
  * közleményben), ez nem számít kifizetettnek.
  */
-function kifizetesAllapot_(lista) {
-  if (!lista.length) return { datum: '', allapot: '', jegyzet: '' };
+function kifizetesAllapot_(lista, brutto) {
+  if (!lista.length) return { datum: '', allapot: '', jegyzet: '', elteres: 0 };
   const biztos = lista.filter(x => !/^ellenőrizd/.test(x.megjegyzes || ''));
   const valasztott = (biztos.length ? biztos : lista).map(x => x.datum).sort();
-  const allapot = !biztos.length ? 'ellenőrizd'
+  let allapot = !biztos.length ? 'ellenőrizd'
     : biztos.some(x => /^eltérő összeg/.test(x.megjegyzes || '')) ? 'eltérő összeg' : 'kifizetve';
+  // Az utalások együtt (pl. két részletben) pontosan kiadják a számlát: kifizetve.
+  // Kis eltérés (legfeljebb 1% és 2000 Ft, pl. lízingrészletnél a kamat): kifizetve, de jelezzük.
+  let elteres = 0;
+  if (allapot === 'eltérő összeg' && Number(brutto)) {
+    const utalt = biztos.reduce((a, x) => a + Math.abs(Number(x.osszeg) || 0), 0);
+    const kulonbseg = utalt - Math.abs(Number(brutto));
+    if (Math.abs(kulonbseg) < 1) allapot = 'kifizetve';
+    else if (Math.abs(kulonbseg) <= Math.min(2000, Math.abs(Number(brutto)) * 0.01)) { allapot = 'kifizetve'; elteres = Math.round(kulonbseg); }
+  }
   const ezres = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
   const tetelek = lista.map(x => '• ' + x.datum.replace(/-/g, '.') + ' – ' + ezres(x.osszeg) + ' Ft' +
     (x.megjegyzes ? ' (' + x.megjegyzes.replace(/^(ellenőrizd|eltérő összeg): /, '') + ')' : '')).join('\n');
@@ -1859,8 +1768,17 @@ function kifizetesAllapot_(lista) {
     'kifizetve': '',
   }[allapot];
   const kell = lista.length > 1 || lista.some(x => x.megjegyzes);
-  return { datum: valasztott[valasztott.length - 1], allapot: allapot,
-    jegyzet: kell ? [fejlec, tetelek, teendo].filter(Boolean).join('\n') : '' };
+  const elteresSor = elteres ? '! Az utalt összeg ' + ezres(Math.abs(elteres)) + ' Ft-tal ' + (elteres > 0 ? 'több' : 'kevesebb') +
+    ', mint a számla – kis eltérés, teljesítettnek vettem (pl. kamat, árfolyam, kerekítés).' : '';
+  return { datum: valasztott[valasztott.length - 1], allapot: allapot, elteres: elteres,
+    jegyzet: kell ? [fejlec, tetelek, elteresSor, teendo].filter(Boolean).join('\n') : '' };
+}
+
+/** A Megjegyzés oszlopba: „! … Ft eltérés” (kis eltéréssel teljesítettnek vett számla), vagy üres. */
+function elteresMegjegyzes_(elteres) {
+  if (!elteres) return '';
+  return '! ' + String(Math.abs(elteres)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + ' Ft-tal ' + (elteres > 0 ? 'több' : 'kevesebb') +
+    ' ment, mint a számla (kis eltérés, teljesítettnek vettem)';
 }
 
 /** Rendezés teljesítés szerint (azon belül kelt szerint); a teljesítés nélküliek a végére. */
@@ -1886,7 +1804,8 @@ const KIMUTATAS_KPI_FEJ = ['Hatókör', 'Bevétel', 'Kiadás', 'Különbség', '
  * több év adata van, true-ra állítva visszajön.
  */
 const KIMUTATAS_KULONBSEG_KARTYA = false;
-const KIMUTATAS_KOLTSEG = ['Számlákra fizetve', 'Számla nélküli kiadás', 'Bér', 'Adó, járulék', 'Banki díjak', 'Hiteltörlesztés'];
+const KIMUTATAS_KOLTSEG = ['Számlákra fizetve', 'Számla nélküli kiadás', 'Bér', 'Földbérlet', 'Finanszírozás kifizetése', 'Adó, járulék',
+                           'Banki díjak', 'Kamat', 'Hiteltörlesztés'];
 const HONAP_ROVID = ['jan.', 'febr.', 'márc.', 'ápr.', 'máj.', 'jún.', 'júl.', 'aug.', 'szept.', 'okt.', 'nov.', 'dec.'];
 
 /**
@@ -2138,7 +2057,7 @@ function osszesito() {
     'Z2:Z=' + SEL + ',' + Q + 'AA2:AA=$X' + (11 + j) + '),$AA$9:$AL$9*1),0)')));
   lap.getRange(11, 17, 12, 2).setNumberFormat(penz);
   lap.getRange(11, 22, 8, 1).setNumberFormat(penz);
-  lap.getRange(11, 25, 6, 1).setNumberFormat(penz);
+  lap.getRange(11, 25, KIMUTATAS_KOLTSEG.length, 1).setNumberFormat(penz);
 
   const cim = (sor, oszlop, szoveg) => lap.getRange(sor, oszlop).setValue(szoveg).setFontSize(12).setFontWeight('bold')
     .setFontColor(SOTET).setVerticalAlignment('bottom');
@@ -2293,8 +2212,9 @@ function partnerNevekEgysegesitese() {
     adat.slice(1).forEach(r => minden.push(
       { 'Partner': r[adat[0].indexOf('Partner')], 'Partner adószám': r[adat[0].indexOf('Partner adószám')], 'Forrás': r[adat[0].indexOf('Forrás')] }));
   });
-  const { nevek, ujak } = partnerNevek_(minden, meglevo);
+  const { nevek, ujak, javitott: javitottAdo } = partnerNevek_(minden, meglevo);
   ujak.forEach(ado => pLap.appendRow([ado, nevek[ado]]));
+  pAdat.forEach((r, i) => { if (i && javitottAdo.indexOf(String(r[0])) !== -1) pLap.getRange(i + 1, 2).setValue(nevek[String(r[0])]); });
   if (ujak.length) szuro_(pLap);
 
   let javitott = 0;
@@ -2323,7 +2243,6 @@ function partnerLap_() {
 }
 
 function egyeztetesLapon_(sheet) {
-  keziPdfPotlas_(sheet);
   const adat = sheet.getDataRange().getValues();
   const fej = adat[0];
   const objektum = (f, r) => { const o = {}; f.forEach((nev, i) => { o[nev] = r[i]; }); return o; };
@@ -2340,14 +2259,9 @@ function egyeztetesLapon_(sheet) {
 
   sorok.forEach((s, i) => {
     const e = eredmeny[i];
-    // A lapon csak az állapot látszik (OK / HIÁNYZÓ PDF / nem számla); a
-    // korábbi kézi megjegyzés (pl. „lízing, számviteli bizonylat”) a Megjegyzés oszlopba kerül.
+    // A bizonylat fajtája (ha nem sima számla) a Megjegyzésbe, ha az üres.
     const regi = String(s['Egyeztetés'] || '');
-    if (o('Megjegyzés') && !s['Megjegyzés']) {
-      // A bizonylat fajtája (ha nem sima számla) és a régi kézi megjegyzés.
-      const megj = [TIPUS_NEV[s['Típus']] || '', ALLAPOT_FELIRATOK.indexOf(regi) === -1 ? regi : ''].filter(Boolean).join(' · ');
-      if (megj) sheet.getRange(i + 2, o('Megjegyzés')).setValue(megj);
-    }
+    if (o('Megjegyzés') && !s['Megjegyzés'] && TIPUS_NEV[s['Típus']]) sheet.getRange(i + 2, o('Megjegyzés')).setValue(TIPUS_NEV[s['Típus']]);
     const allapot = allapotFelirat_(e.egyeztetes, vegsoPdf[i], kezi_(s['Kézzel rendezve']));
     if (allapot !== regi) sheet.getRange(i + 2, o('Egyeztetés')).setValue(allapot);
     if (e.pdf && e.pdf !== s['PDF']) sheet.getRange(i + 2, o('PDF')).setValue(e.pdf);
@@ -2386,26 +2300,6 @@ function egyeztetesLapon_(sheet) {
   });
   sorokEltavolitasa_(sheet, torlendo.map(sor => sorok[sor - 2]['Azonosító']));
   if (torlendo.length) Logger.log(sheet.getName() + ' – összevont e-mailes sorok: ' + torlendo.length);
-  archivTisztitas_(arch);
-}
-
-/** A KONFIG.KEZI_PDF-ben megadott PDF-ek beírása a PDF nélküli NAV-sorokba. */
-function keziPdfPotlas_(sheet) {
-  const lista = KONFIG.KEZI_PDF || {};
-  if (!Object.keys(lista).length || sheet.getLastRow() < 2) return;
-  const adat = sheet.getDataRange().getValues();
-  const fej = adat[0];
-  const iSz = fej.indexOf('Számlaszám'), iP = fej.indexOf('PDF'), iF = fej.indexOf('Forrás');
-  adat.slice(1).forEach((r, i) => {
-    const id = lista[String(r[iSz]).trim()];
-    if (!id || emailes_(r[iF]) || (r[iP] && r[iP] !== 'nincs PDF')) return;
-    try {
-      sheet.getRange(i + 2, iP + 1).setValue(DriveApp.getFileById(id).getUrl());
-      Logger.log('Kézi PDF beírva: ' + sheet.getName() + ' – ' + r[iSz]);
-    } catch (err) {
-      Logger.log('Kézi PDF nem érhető el (' + r[iSz] + '): ' + err);
-    }
-  });
 }
 
 /** Szövegként tárolt összeg számmá („1 587 500”, „-26975000”, „35106,5”); ha nem ilyen, null. */
@@ -2414,11 +2308,6 @@ function szovegSzam_(x) {
   const t = x.replace(/[\s\u00a0]/g, '');
   return /^-?\d+(?:[.,]\d{1,2})?$/.test(t) ? Number(t.replace(',', '.')) : null;
 }
-
-/** Belső egyeztetési eredmények és régi feliratok, amelyek nem kézi megjegyzések. */
-const ALLAPOT_FELIRATOK = ['OK', 'HIÁNYZÓ PDF', 'nem számla (díjbekérő)', 'OK – PDF e-mailből', 'OK – NAV-ban megvan',
-  'nincs NAV-adat erre az időszakra', 'NAV-ban nem található (pl. külföldi számla)', 'díjbekérő – nem számla',
-  'szkennelt (NAV-ban nincs)', 'KÉZZEL RENDEZVE'];
 
 /** A lapon látható állapot: van-e PDF a bizonylathoz (díjbekérőnél is, mert azt is le kell adni). */
 function allapotFelirat_(belso, pdf, kezi) {
@@ -2463,21 +2352,6 @@ function sorokEltavolitasa_(sheet, azonositok) {
   return torolt;
 }
 
-/** Az archív lapon azonosítónként egy sor maradjon (a korábbi hiba miatti ismétlődések). */
-function archivTisztitas_(arch) {
-  if (arch.getLastRow() < 3) return;
-  const adat = arch.getDataRange().getValues();
-  const a = adat[0].indexOf('Azonosító');
-  let dupla = 0;
-  // alulról fölfelé, sorszám szerint (itt minden ismétlődés azonos tartalmú)
-  for (let i = adat.length - 1; i >= 1; i--) {
-    if (adat.slice(1, i).some(r => r[a] === adat[i][a])) {
-      try { arch.deleteRow(i + 1); dupla++; } catch (err) { Logger.log('Archív sor törlése nem sikerült: ' + err); }
-    }
-  }
-  if (dupla) Logger.log('Archív lap: ' + dupla + ' ismétlődő sor törölve');
-}
-
 /**
  * A NAV-sorból hiányzó adatok pótlása a párja (e-mailes PDF) alapján: üres
  * dátumok (pl. a NAV nem adja meg a finanszírozott számla határidejét),
@@ -2513,21 +2387,6 @@ function adattisztitas_(sheet) {
     sheet.getRange(2, c + 1, Math.max(sheet.getMaxRows() - 1, 1), 1).setNumberFormat('@');
     adat.slice(1).forEach((r, i) => { if (typeof r[c] === 'number') sheet.getRange(i + 2, c + 1).setValue(String(r[c])); });
   });
-  // E-számla: a régebbi sorokhoz a mentett számlázz.hu-XML-ből (egyszer; utána már ki van töltve).
-  const e = fej.indexOf('E-számla'), x = fej.indexOf('XML');
-  if (e !== -1 && x !== -1) {
-    adat.slice(1).forEach((r, i) => {
-      const id = (/\/d\/([^/?]+)/.exec(String(r[x] || '')) || [])[1];
-      if (r[e] || !id) return;
-      try {
-        const ertek = kinyer_(DriveApp.getFileById(id).getBlob().getDataAsString('UTF-8')).eszamla;
-        // ha az XML-ben nincs adat, „–”, hogy ne olvassuk újra minden futáskor
-        sheet.getRange(i + 2, e + 1).setValue(ertek || '–');
-      } catch (err) {
-        Logger.log('E-számla nem olvasható (' + sheet.getName() + ', ' + (i + 2) + '. sor): ' + err);
-      }
-    });
-  }
   // Szövegként tárolt összeg és dátum (e-mailből kiolvasva) → szám és dátum, hogy formázható és rendezhető legyen.
   const b = fej.indexOf('Bruttó');
   if (b !== -1) {
@@ -2656,8 +2515,19 @@ const BANK_KODOK = {
 /** Banki tétel kategóriája (ami nem számlafizetés: adó, bér, hitel, banki díj). */
 function bankKategoria_(t, sajatAdoszamok) {
   const k = (t.kozlemeny + ' ' + t.partner + ' ' + (t.partnerBank || '') + ' ' + t.megnevezes).toLowerCase();
-  if (t.dijtetel || /díj|jutalék|kamat/.test(t.megnevezes.toLowerCase()) && !t.partner) return 'banki díj';
+  const bank = (t.megnevezes + ' ' + (t.partner ? '' : t.kozlemeny)).toLowerCase();   // a bank saját megnevezése
+  // Kamat (pl. a folyószámlahitel kamata): külön költség.
+  if (/kamat/.test(bank) && !t.partner) return 'kamat';
+  // A folyószámlahitel lehívása/törlesztése és a betétlekötés csak a saját pénz mozgása: nem kiadás, nem bevétel.
+  if (/folyószámlahitel|folyószámla-hitel/.test(bank)) return 'folyószámlahitel';
+  if (/betét\s*lekötés|betétlekötés|lekötött betét|betét\s*(visszavezetés|megszüntetés|lejárat)/.test(bank)) return 'betét';
+  if (t.dijtetel || /díj|jutalék/.test(t.megnevezes.toLowerCase()) && !t.partner) return 'banki díj';
   if (/hitel|törlesztés/.test(t.megnevezes.toLowerCase())) return 'hitel';
+  // Földbérleti díj: nincs róla számla, külön költség.
+  const ekezetNelkul = (x) => String(x || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  // (A partner neve alapján csak maga az utalás, a hozzá tartozó banki díjsor nem.)
+  if (/f[oö]ld\s*-?\s*b?[eé]rl/.test(k) || (t.partner && !/díjrész|jutalék/.test(k) &&
+      (KONFIG.FOLDBERLET_PARTNEREK || []).some(n => ekezetNelkul(t.partner).indexOf(ekezetNelkul(n)) !== -1))) return 'földbérlet';
   // helyi adók, pótlékok is (önkormányzat, „Dvár Önk.”, „Lápafő községi önkorm. pótlék”)
   if (/államkincstár|\bnav\b|adó- és vámhivatal|önkorm|önk\.|pótlék|járulék|társ\.\s?bizt|visszat[eé]r[ií]t[eé]s/.test(k) || sajatAdoszamok.some(a => k.indexOf(a) !== -1)) return 'adó / járulék / támogatás';
   if (/\bbér\b|mozgóbér|munkabér/.test(k)) return 'bér';
@@ -2731,12 +2601,49 @@ function bankParositas_(tetelek, szamlak) {
       // tavalyi számla száma), a párosítás csak valószínű: kézzel kell ellenőrizni.
       // Ha viszont a partner is ugyanaz (pl. a közleményben szerződés- vagy ügyfélszám áll), kifizetettnek vesszük.
       const mas = masHivatkozas_(t.kozlemeny, lehet[0].s.szamlaszam);
-      const megj = !mas ? '' : partnerEgyezik_(t.partner, lehet[0].s.partner) ? 'közlemény: „' + mas + '”'
+      // Kártyás fizetés (a közleményben a kártyaszám csillagozva) a kelt napjától a határidő (ha nincs: a kelt)
+      // utáni 5. napig: a közleményben nem lehet számlaszám, az összeg és a nap dönt.
+      const kartyas = /\d{4,8}\*{3,}\d{4}/.test(t.kozlemeny) && lehet[0].s.kelt &&
+        t.datum >= napokkal_(lehet[0].s.kelt, -1) && t.datum <= napokkal_(lehet[0].s.fizh > lehet[0].s.kelt ? lehet[0].s.fizh : lehet[0].s.kelt, 5);
+      const megj = !mas ? '' : kartyas ? 'kártyás fizetés'
+        : partnerEgyezik_(t.partner, lehet[0].s.partner) ? 'közlemény: „' + mas + '”'
         : 'ellenőrizd: a közleményben „' + mas + '” áll';
       ki[ti] = { szamlak: [lehet[0].i], mod: 'összeg', megjegyzes: megj };
     } else if (lehet.length > 1) {
       ki[ti].megjegyzes = lehet.length + ' azonos összegű számla – kézzel kell választani';
     }
+  });
+
+  // 3. kör: ugyanaz a partner, az összeg csak kicsit tér el (legfeljebb 1% és 2000 Ft, pl. a
+  // lízingrészlet kamata), és egyetlen ilyen számla van az időszakban.
+  tetelek.forEach((t, ti) => {
+    if (ki[ti].szamlak.length || ki[ti].megjegyzes || t.kategoria || !t.partner) return;
+    const lehet = jeloltek(t).filter(x => {
+      const b = Math.abs(Number(x.s.brutto) || 0), d = Math.abs(b - Math.abs(t.osszeg));
+      return !foglalt[x.i] && b && d >= 1 && d <= Math.min(2000, b * 0.01) && partnerEgyezik_(t.partner, x.s.partner) &&
+        (!x.s.kelt || t.datum >= napokkal_(x.s.kelt, -5)) && t.datum <= napokkal_(x.s.fizh || x.s.kelt || t.datum, 60);
+    });
+    if (lehet.length !== 1) return;
+    foglalt[lehet[0].i] = true;
+    ki[ti] = { szamlak: [lehet[0].i], mod: 'kis eltérés',
+               megjegyzes: 'eltérő összeg: számla ' + Math.round(Math.abs(Number(lehet[0].s.brutto))) + ' Ft, utalás ' + Math.round(Math.abs(t.osszeg)) + ' Ft' };
+  });
+  // 4. kör: a finanszírozás kifizetése („FINANSZÍROZÁS” a közleményben) ugyanannak a partnernek
+  // a finanszírozott, még nyitott számláit rendezi, amelyek határideje az utalás körül van
+  // (±60 nap), a legrégebbitől, amíg az összeg kitart. Ami nem talál számlát (pl. a tavalyi
+  // finanszírozás, aminek a számlái nincsenek a táblában), az a kimutatásban „Finanszírozás kifizetése”.
+  tetelek.forEach((t, ti) => {
+    if (ki[ti].szamlak.length || t.kategoria || t.osszeg >= 0 || !/finansz/i.test(t.kozlemeny)) return;
+    const lehet = jeloltek(t).filter(x => !foglalt[x.i] && /finansz/i.test(String(x.s.fizmod || '')) && x.s.fizh &&
+      partnerEgyezik_(t.partner, x.s.partner) && t.datum >= napokkal_(x.s.fizh, -60) && t.datum <= napokkal_(x.s.fizh, 60))
+      .sort((a, b) => (String(a.s.kelt) + a.s.szamlaszam).localeCompare(String(b.s.kelt) + b.s.szamlaszam));
+    let marad = Math.abs(t.osszeg);
+    const valasztott = [];
+    lehet.forEach(x => { const b = Math.abs(Number(x.s.brutto) || 0); if (b && b <= marad + 1) { valasztott.push(x); marad -= b; } });
+    if (!valasztott.length) return;
+    valasztott.forEach(x => { foglalt[x.i] = true; });
+    ki[ti] = { szamlak: valasztott.map(x => x.i), mod: 'finanszírozás',
+               megjegyzes: marad >= 1 ? 'finanszírozás: ' + Math.round(marad) + ' Ft nem számlához tartozik (pl. kamat)' : '' };
   });
   return ki;
 }
@@ -2791,7 +2698,8 @@ function napokkal_(iso, napok) {
  * A kiadások pozitív számként. Oszlopok: BANK_HAVI_FEJ.
  */
 const BANK_HAVI_FEJ = ['Hónap', 'Számlákra fizetve', 'Számla nélküli kiadás', 'Bér', 'Adó, járulék', 'Banki díjak',
-                       'Hiteltörlesztés', 'Számlákból befolyt', 'Támogatás, visszatérítés', 'Hitelfelvét', 'Egyéb bevétel'];
+                       'Hiteltörlesztés', 'Számlákból befolyt', 'Támogatás, visszatérítés', 'Hitelfelvét', 'Egyéb bevétel',
+                       'Földbérlet', 'Kamat', 'Finanszírozás kifizetése'];
 
 function bankOsszesites_(sorok, cegek) {
   return cegek.map(ceg => {
@@ -2804,7 +2712,12 @@ function bankOsszesites_(sorok, cegek) {
       const ki = osszeg < 0;
       const kat = String(s['Kategória'] || '');
       o['Banki díjak'] += -(Number(s['Banki díj']) || 0);
-      if (kat === 'banki díj') o['Banki díjak'] += -osszeg;
+      if (kat === 'folyószámlahitel' || kat === 'betét') { /* saját pénz mozgása: se kiadás, se bevétel */ }
+      else if (kat === 'kamat') o['Kamat'] += -osszeg;
+      else if (kat === 'földbérlet') o['Földbérlet'] += -osszeg;
+      // a számlához nem párosult finanszírozás-kifizetés (pl. a tavalyi finanszírozott vásárlásé)
+      else if (ki && !s['Számla'] && (kat === 'finanszírozás' || (!kat && /finansz/i.test(String(s['Közlemény'] || ''))))) o['Finanszírozás kifizetése'] += -osszeg;
+      else if (kat === 'banki díj') o['Banki díjak'] += -osszeg;
       else if (kat === 'bér') o['Bér'] += -osszeg;
       else if (kat === 'hitel') o[ki ? 'Hiteltörlesztés' : 'Hitelfelvét'] += Math.abs(osszeg);
       else if (kat === 'adó / járulék / támogatás') { if (ki) o['Adó, járulék'] += -osszeg; else o['Támogatás, visszatérítés'] += osszeg; }
@@ -2831,13 +2744,15 @@ function osszesitoAdatok_(sorok, cegek, ma, bankIdoszak) {
     fizh: isoDatum_(s['Fizetési határidő']),
     partner: String(s['Partner'] || ''),
     szamlaszam: String(s['Számlaszám'] || ''),
-    brutto: Number(s['Bruttó']) || 0,
+    // a két cég közti, részben beszámított/kifizetett számlánál a hátralék számít
+    brutto: String(s['Kifizetés'] || '') === 'részben rendezve' && /^hátralék: ([\d ]+) Ft/.test(String(s['Megjegyzés'] || ''))
+      ? Number(/^hátralék: ([\d ]+) Ft/.exec(String(s['Megjegyzés']))[1].replace(/ /g, '')) : Number(s['Bruttó']) || 0,
     fizmod: fizetesiModNorm_(s['Fizetési mód']),
     pdfHianyzik: !/^https?:/.test(String(s['PDF'] || '')),
     eszamla: s['E-számla'] === 'igen',
     kezi: kezi_(s['Kézzel rendezve']),
     // a csak valószínű („ellenőrizd”) párosítás nem számít kifizetettnek
-    fizetve: s['Kifizetés'] !== undefined ? ['kifizetve', 'eltérő összeg'].indexOf(String(s['Kifizetés'])) !== -1
+    fizetve: s['Kifizetés'] !== undefined ? ['kifizetve', 'eltérő összeg', 'magánból', 'beszámítva', 'kézzel rendezve'].indexOf(String(s['Kifizetés'])) !== -1
       : !!s['Fizetve'] && String(s['Fizetve']).indexOf('?') === -1,
   })).filter((t, i) => (!sorok[i]['Pénznem'] || sorok[i]['Pénznem'] === 'HUF') && sorok[i]['Típus'] !== 'D' && t.honap);
 
@@ -2913,13 +2828,19 @@ function partnerNevek_(sorok, meglevo) {
     csoport[nev] = (csoport[nev] || 0) + 1;
   });
   const leggyakoribb = (o) => Object.keys(o).sort((a, b) => o[b] - o[a])[0];
-  const ujak = [];
+  const ujak = [], javitott = [];
   Object.keys(jeloltek).forEach(k => {
     if (nevek[k]) return;
     nevek[k] = leggyakoribb(jeloltek[k].hivatalos) || leggyakoribb(jeloltek[k].email);
     ujak.push(k);
   });
-  return { nevek: nevek, ujak: ujak };
+  // A saját cégek neve rögzített: egy félreolvasott irat nem írhatja felül.
+  Object.keys(KONFIG.SAJAT_NEVEK || {}).forEach(k => {
+    if (!(k in nevek) || nevek[k] === KONFIG.SAJAT_NEVEK[k]) return;
+    nevek[k] = KONFIG.SAJAT_NEVEK[k];
+    if (ujak.indexOf(k) === -1) javitott.push(k);
+  });
+  return { nevek: nevek, ujak: ujak, javitott: javitott };
 }
 
 /** Melyik cégé a kulcs: { id, nev } vagy null. */
@@ -3334,7 +3255,7 @@ function egyeztetesEredmeny_(sorok) {
     if (g) { parja[g.i] = n.i; navPar[n.i] = g; }
   });
   parosit((n, g) => norm(n['Számlaszám']) && norm(n['Számlaszám']) === norm(g['Számlaszám']));
-  // Szövegfelismerési ráadás a számlaszám végén (pl. „100359617413Teljes”): elég, ha azzal kezdődik.
+  // Szövegfelismerési ráadás a számlaszám végén (pl. „100000000001Teljes”): elég, ha azzal kezdődik.
   parosit((n, g) => norm(n['Számlaszám']).length >= 8 && norm(g['Számlaszám']).indexOf(norm(n['Számlaszám'])) === 0 &&
     !/\d/.test(norm(g['Számlaszám']).slice(norm(n['Számlaszám']).length)));
   parosit((n, g) => !norm(g['Számlaszám']) && ado8(n['Partner adószám']) &&
@@ -3458,10 +3379,7 @@ function utvonal_(mappa, nevek) {
   }, mappa);
 }
 
-/**
- * A Számlanapló „Napló” lapja. Ha a táblázat egy régebbi oszloprenddel jött
- * létre, a régi lapot „Régi” néven megtartja, és új lapot kezd.
- */
+/** A Számlanapló táblázat (ha még nincs, létrehozza a Számlák mappában). */
 let tablazatGyorsitotar_ = null;
 
 function tablazat_() {
@@ -3475,11 +3393,6 @@ function tablazat_() {
     ss = SpreadsheetApp.create('Számlanapló');
     DriveApp.getFileById(ss.getId()).moveTo(gyoker_());
     props.setProperty('SHEET_ID', ss.getId());
-  }
-  // Egyszeri átrendezés: a régi közös „Napló” lap sorai a cégek lapjaira kerülnek.
-  if (!props.getProperty('ATRENDEZVE')) {
-    atrendezes_(ss);
-    props.setProperty('ATRENDEZVE', '1');
   }
   tablazatGyorsitotar_ = ss;
   return ss;
@@ -3548,27 +3461,6 @@ function azonKeres_(azon) {
     if (talalat) return { sheet: sheet, sor: talalat.getRow(), iktatoszam: sheet.getRange(talalat.getRow(), fej.indexOf('Iktatószám') + 1).getValue() };
   }
   return null;
-}
-
-/** A régi közös „Napló” lap sorait szétosztja a cégek lapjaira, a régit elrejti. */
-function atrendezes_(ss) {
-  const regi = ss.getSheetByName('Napló');
-  cegNevek_().forEach(nev => lap_(nev, ss));
-  if (regi && regi.getLastRow() > 1) {
-    const adat = regi.getDataRange().getValues();
-    const fej = adat[0];
-    cegNevek_().forEach(nev => {
-      const sorok = adat.slice(1).filter(r => r[fej.indexOf('Cég')] === nev)
-        .map(r => OSZLOPOK.map(o => (fej.indexOf(o) === -1 ? '' : r[fej.indexOf(o)])));
-      if (!sorok.length) return;
-      const sheet = ss.getSheetByName(nev);
-      sheet.getRange(sheet.getLastRow() + 1, 1, sorok.length, OSZLOPOK.length).setValues(sorok);
-      szuro_(sheet);
-    });
-  }
-  if (regi) { regi.setName('Napló (régi)'); regi.hideSheet(); }
-  const regebbi = ss.getSheetByName('Régi');
-  if (regebbi) regebbi.hideSheet();
 }
 
 function md5_(bajtok) {
@@ -3670,6 +3562,8 @@ function formazas_(sheet) {
     const kf = [tartomany('Kifizetés')];
     szabalyok.push(SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo('kifizetve')
       .setFontColor(SZIN.zoldSzoveg).setRanges(kf).build());
+    ['magánból', 'elhatárolt', 'kézzel rendezve', 'beszámítva'].forEach(t => szabalyok.push(SpreadsheetApp.newConditionalFormatRule()
+      .whenTextEqualTo(t).setFontColor(SZIN.szurkeSzoveg).setRanges(kf).build()));
     szabalyok.push(SpreadsheetApp.newConditionalFormatRule().whenCellNotEmpty()
       .setFontColor(SZIN.narancsSzoveg).setBold(true).setRanges(kf).build());
   }
@@ -3683,12 +3577,6 @@ function formazas_(sheet) {
       .setBackground(SZIN.szurke).setFontColor(SZIN.szurkeSzoveg).setRanges(cel).build());
   }
   sheet.setConditionalFormatRules(szabalyok);
-  // A korábban betett szeletelőt levesszük; helyette a fejléc szűrője és a Hiányzó PDF-ek lap.
-  try {
-    sheet.getSlicers().forEach(sz => sz.remove());
-  } catch (err) {
-    Logger.log('Szeletelő törlése nem sikerült (' + sheet.getName() + '): ' + err);
-  }
 }
 
 /**
@@ -3713,6 +3601,267 @@ function oszlopSorrend_(sheet) {
  * „Hiányzó PDF-ek” lap: a két cég összes PDF nélküli bizonylata partnerenként,
  * soronként egy „ugrás” linkkel a cég lapján lévő sorhoz. Minden egyeztetéskor újraírja.
  */
+/** KONFIG.KEZI_RENDEZETT: a felsorolt számlák „Kézzel rendezve” pipát és megjegyzést kapnak. */
+function keziRendezes_(sheet) {
+  const lista = KONFIG.KEZI_RENDEZETT || {};
+  if (!Object.keys(lista).length || sheet.getLastRow() < 2) return;
+  const adat = sheet.getDataRange().getValues();
+  const fej = adat[0];
+  const iSz = fej.indexOf('Számlaszám'), iK = fej.indexOf('Kézzel rendezve'), iM = fej.indexOf('Megjegyzés');
+  if (iK === -1) return;
+  adat.slice(1).forEach((r, i) => {
+    const megj = lista[String(r[iSz]).trim()];
+    if (megj === undefined || kezi_(r[iK])) return;
+    sheet.getRange(i + 2, iK + 1).setValue(true);
+    if (iM !== -1 && (!r[iM] || /^! /.test(String(r[iM])))) sheet.getRange(i + 2, iM + 1).setValue(megj);
+    Logger.log('Kézzel rendezettnek jelölve: ' + sheet.getName() + ' – ' + r[iSz]);
+  });
+}
+
+/**
+ * NAV-ból jött bejövő számla, ahol a NAV nem adja meg a fizetési módot („egyéb”/üres) és a
+ * határidőt, de van PDF: a PDF-ből (ingyenes szövegfelismerés, Gemini nélkül) pótoljuk,
+ * pl. a „Finanszírozás” fizetési módot és a 2027-es határidőt. Minden PDF-et egyszer nézünk meg.
+ */
+function navAdatPotlas_(sheet, keret) {
+  if (keret.db <= 0 || sheet.getLastRow() < 2) return;
+  const props = PropertiesService.getScriptProperties();
+  const kesz = JSON.parse(props.getProperty('NAV_POTLAS_KESZ') || '{}');
+  const adat = sheet.getDataRange().getValues();
+  const fej = adat[0];
+  const o = (n) => fej.indexOf(n);
+  let valt = false;
+  adat.slice(1).forEach((r, i) => {
+    if (keret.db <= 0) return;
+    const mod = fizetesiModNorm_(r[o('Fizetési mód')]);
+    const id = (/\/d\/([^/?]+)/.exec(String(r[o('PDF')] || '')) || [])[1];
+    const azon = String(r[o('Azonosító')] || '');
+    if (r[o('Irány')] !== 'Bejövő' || emailes_(r[o('Forrás')]) || r[o('Forrás')] === 'Szkennelt' ||
+        (mod && mod !== 'egyéb') || r[o('Fizetési határidő')] || !id || !azon || kesz[azon]) return;
+    keret.db--;
+    kesz[azon] = 1; valt = true;
+    try {
+      const a = pdfAdatok_(pdfSzoveg_(DriveApp.getFileById(id).getBlob()), KONFIG.SAJAT_ADOSZAMOK);
+      const ujMod = fizetesiModNorm_(a.fizmod);
+      if (a.fizh) sheet.getRange(i + 2, o('Fizetési határidő') + 1).setValue(a.fizh);
+      if (ujMod && ujMod !== 'egyéb') sheet.getRange(i + 2, o('Fizetési mód') + 1).setValue(ujMod);
+      if (a.fizh || (ujMod && ujMod !== 'egyéb'))
+        Logger.log('PDF-ből pótolva: ' + sheet.getName() + ' – ' + r[o('Számlaszám')] + ' (' + (ujMod || '') + ' ' + (a.fizh || '') + ')');
+    } catch (err) {
+      Logger.log('A PDF nem olvasható a pótláshoz (' + r[o('Számlaszám')] + '): ' + err);
+    }
+  });
+  if (valt) props.setProperty('NAV_POTLAS_KESZ', JSON.stringify(kesz));
+}
+
+/** A saját cég adószáma (első 8 számjegy) a lap neve alapján. */
+function cegAdoszama_(cegNev) {
+  const jelek = (KONFIG.CEG_JELEK || {})[cegNev] || [];
+  return (KONFIG.SAJAT_ADOSZAMOK || []).find(a => jelek.indexOf(a) !== -1) || '';
+}
+
+/**
+ * Az Elszámolások lap adatai (tiszta függvény). lapok: [{ ceg, sorok: [{oszlopnév: érték}] }].
+ * magan: a magánból fizetett céges számlák (a cég ennyivel tartozik a tulajdonosnak);
+ * kozott: a két saját cég egymásnak kiállított számlái (a fizető cég lapjáról) és a nyitott egyenleg.
+ */
+function elszamolasAdatok_(lapok) {
+  const rendezett = (s) => ['kifizetve', 'eltérő összeg', 'beszámítva'].indexOf(String(s['Kifizetés'] || '')) !== -1 || kezi_(s['Kézzel rendezve']);
+  const hatralek = (s) => String(s['Kifizetés'] || '') === 'részben rendezve' && /^hátralék: ([\d ]+) Ft/.test(String(s['Megjegyzés'] || ''))
+    ? Number(/^hátralék: ([\d ]+) Ft/.exec(String(s['Megjegyzés']))[1].replace(/ /g, '')) : Number(s['Bruttó']) || 0;
+  const magan = [], kozott = [], maganOssz = {}, nyitott = {};
+  lapok.forEach(l => {
+    const sajat = cegAdoszama_(l.ceg);
+    l.sorok.forEach((s, i) => {
+      if (String(s['Kifizetés'] || '') === 'magánból') {
+        magan.push({ ceg: l.ceg, i: i, s: s });
+        if (!s['Pénznem'] || s['Pénznem'] === 'HUF') maganOssz[l.ceg] = (maganOssz[l.ceg] || 0) + (Number(s['Bruttó']) || 0);
+      }
+      const masik = lapok.find(m => m.ceg !== l.ceg && cegAdoszama_(m.ceg) && cegAdoszama_(m.ceg) === adoszamKulcs_(s['Partner adószám']));
+      if (sajat && masik && s['Irány'] === 'Bejövő' && s['Típus'] !== 'D') {
+        const nyitva = !rendezett(s);
+        kozott.push({ fizeto: l.ceg, kinek: masik.ceg, i: i, s: s, nyitva: nyitva, hatralek: nyitva ? hatralek(s) : 0 });
+        if (nyitva) nyitott[l.ceg + '→' + masik.ceg] = (nyitott[l.ceg + '→' + masik.ceg] || 0) + hatralek(s);
+      }
+    });
+  });
+  return { magan: magan, maganOssz: maganOssz, kozott: kozott, nyitott: nyitott };
+}
+
+/**
+ * A két saját cég egymás közötti elszámolása (tiszta függvény).
+ * szamlak: [{ kulcs, fizeto, kinek, szamlaszam, brutto, kelt }] — minden számla egyszer;
+ * utalasok: { 'A→B': az A cég által a B-nek utalt összeg }.
+ * Irányonként a legrégebbi számlától kezdve előbb az utalások, aztán a beszámítás (a két irány
+ * nyitott összegének kisebbike) rendezi a számlákat. Visszaad: { allapot: {kulcs: {allapot, utalva,
+ * beszamitva, hatralek}}, beszamitas, nyitott: {irány: összeg} }.
+ */
+function kozottiElszamolas_(szamlak, utalasok) {
+  const iranyok = {};
+  szamlak.forEach(s => { (iranyok[s.fizeto + '→' + s.kinek] = iranyok[s.fizeto + '→' + s.kinek] || []).push(s); });
+  const nyitottElso = {};
+  Object.keys(iranyok).forEach(ir => {
+    const ossz = iranyok[ir].reduce((a, s) => a + (Number(s.brutto) || 0), 0);
+    nyitottElso[ir] = Math.max(0, ossz - (Number((utalasok || {})[ir]) || 0));
+  });
+  const ir = Object.keys(nyitottElso);
+  const ellen = (x) => { const [a, b] = x.split('→'); return b + '→' + a; };
+  const allapot = {}, nyitott = {};
+  let beszamitas = 0;
+  ir.forEach(x => { beszamitas = Math.max(beszamitas, Math.min(nyitottElso[x], nyitottElso[ellen(x)] || 0)); });
+  Object.keys(iranyok).forEach(x => {
+    let utalas = Number((utalasok || {})[x]) || 0;
+    let besz = Math.min(nyitottElso[x], nyitottElso[ellen(x)] || 0);
+    nyitott[x] = 0;
+    iranyok[x].slice().sort((p, q) => (String(p.kelt) + p.szamlaszam).localeCompare(String(q.kelt) + q.szamlaszam)).forEach(s => {
+      const b = Number(s.brutto) || 0;
+      const u = Math.min(utalas, b); utalas -= u;
+      const k = Math.min(besz, b - u); besz -= k;
+      const h = Math.round(b - u - k);
+      nyitott[x] += h;
+      allapot[s.kulcs] = { allapot: h < 1 ? (k > 0 ? 'beszámítva' : 'kifizetve') : (u + k > 0 ? 'részben rendezve' : ''),
+                           utalva: Math.round(u), beszamitva: Math.round(k), hatralek: h };
+    });
+  });
+  return { allapot: allapot, beszamitas: Math.round(beszamitas), nyitott: nyitott };
+}
+
+/**
+ * A két saját cég egymásnak kiállított számláinak Kifizetés állapota a beszámítás és a cégek
+ * közti utalások szerint (a banki egyeztetés után fut, mindkét cég lapján átírja).
+ */
+function kozottiElszamolasAlkalmazasa_() {
+  const lapok = lapok_();
+  if (lapok.length !== 2) return;
+  const adatok = lapok.map(sheet => ({ sheet: sheet, ceg: sheet.getName(), ado: cegAdoszama_(sheet.getName()), adat: sheet.getDataRange().getValues() }));
+  if (adatok.some(a => !a.ado)) return;
+  const szamlak = [], helyek = {};
+  adatok.forEach(a => {
+    const masik = adatok.find(m => m !== a);
+    const o = (n) => a.adat[0].indexOf(n);
+    a.adat.slice(1).forEach((r, i) => {
+      if (adoszamKulcs_(r[o('Partner adószám')]) !== masik.ado || r[o('Típus')] === 'D') return;
+      const kulcs = String(r[o('Számlaszám')] || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (!kulcs) return;
+      (helyek[kulcs] = helyek[kulcs] || []).push({ a: a, i: i });
+      if (r[o('Irány')] === 'Bejövő' && !szamlak.some(s => s.kulcs === kulcs)) {
+        szamlak.push({ kulcs: kulcs, fizeto: a.ceg, kinek: masik.ceg, szamlaszam: String(r[o('Számlaszám')]), brutto: Number(r[o('Bruttó')]) || 0,
+                       kelt: isoDatum_(r[o('Kelt')]) });
+      }
+    });
+  });
+  if (!szamlak.length) return;
+  // A cégek közti utalás: a fizető cég bankjából a másik cégnek (a díjsorok nélkül).
+  const bank = tablazat_().getSheetByName('Bank');
+  const utalasok = {}, utolsoNap = {};
+  if (bank && bank.getLastRow() > 1) {
+    const b = bank.getDataRange().getValues();
+    const bf = (n) => b[0].indexOf(n);
+    b.slice(1).forEach(r => {
+      const osszeg = Number(r[bf('Összeg')]) || 0;
+      const a = adatok.find(x => x.ceg === r[bf('Cég')]);
+      if (!a || osszeg >= 0 || r[bf('Kategória')] === 'banki díj') return;
+      const masik = adatok.find(m => m !== a);
+      const nev = (KONFIG.SAJAT_NEVEK || {})[masik.ado] || masik.ceg;
+      if (!partnerEgyezik_(String(r[bf('Partner')] || ''), nev) && !partnerEgyezik_(String(r[bf('Partner')] || ''), masik.ceg)) return;
+      const ir = a.ceg + '→' + masik.ceg;
+      utalasok[ir] = (utalasok[ir] || 0) + Math.abs(osszeg);
+      const nap = isoDatum_(r[bf('Dátum')]);
+      if (nap > (utolsoNap[ir] || '')) utolsoNap[ir] = nap;
+    });
+  }
+  const e = kozottiElszamolas_(szamlak, utalasok);
+  const ft = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + ' Ft';
+  szamlak.forEach(s => {
+    const al = e.allapot[s.kulcs];
+    const ir = s.fizeto + '→' + s.kinek;
+    const jegyzet = !al.allapot ? '' : ['A két cég közti elszámolás:',
+      al.utalva ? '• utalással rendezve: ' + ft(al.utalva) : '', al.beszamitva ? '• beszámítva a másik cég számláival szemben: ' + ft(al.beszamitva) : '',
+      al.hatralek ? '• hátralék: ' + ft(al.hatralek) : ''].filter(Boolean).join('\n');
+    (helyek[s.kulcs] || []).forEach(h => {
+      const o = (n) => h.a.adat[0].indexOf(n);
+      const r = h.a.adat[h.i + 1];
+      const sor = h.i + 2;
+      if (o('Kifizetés') !== -1 && String(r[o('Kifizetés')] || '') !== al.allapot) h.a.sheet.getRange(sor, o('Kifizetés') + 1).setValue(al.allapot);
+      if (o('Kifizetés') !== -1) h.a.sheet.getRange(sor, o('Kifizetés') + 1).setNote(jegyzet);
+      if (o('Fizetve') !== -1) {
+        const nap = al.utalva && (al.allapot === 'kifizetve' || al.allapot === 'beszámítva') ? utolsoNap[ir] : '';
+        if (isoDatum_(r[o('Fizetve')]) !== (nap || '')) h.a.sheet.getRange(sor, o('Fizetve') + 1).setValue(nap ? new Date(Number(nap.slice(0, 4)), Number(nap.slice(5, 7)) - 1, Number(nap.slice(8, 10))) : '');
+      }
+      if (o('Megjegyzés') !== -1) {
+        const regi = String(r[o('Megjegyzés')] || ''), uj = al.allapot === 'részben rendezve' ? 'hátralék: ' + ft(al.hatralek) : '';
+        if ((regi === '' || /^hátralék: /.test(regi)) && regi !== uj) h.a.sheet.getRange(sor, o('Megjegyzés') + 1).setValue(uj);
+      }
+    });
+  });
+  if (e.beszamitas) Logger.log('A két cég közti beszámítás: ' + ft(e.beszamitas));
+}
+
+/** Elszámolások lap: magánból fizetett számlák és a két cég egymás közötti tartozása. */
+function elszamolasokLap_() {
+  const ss = tablazat_();
+  const lapok = lapok_();
+  const forras = lapok.map(sheet => {
+    const adat = sheet.getDataRange().getValues();
+    return { ceg: sheet.getName(), id: sheet.getSheetId(),
+             sorok: adat.slice(1).map(r => { const x = {}; adat[0].forEach((n, k) => { x[n] = r[k]; }); return x; }) };
+  });
+  const e = elszamolasAdatok_(forras);
+  const ugras = (ceg, i) => keplet_('=HYPERLINK("#gid=' + forras.find(f => f.ceg === ceg).id + '&range=A' + (i + 2) + '","ugrás →")');
+  const ft = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + ' Ft';
+
+  let lap = ss.getSheetByName('Elszámolások');
+  if (!lap) lap = ss.insertSheet('Elszámolások', 2);
+  lap.clear();
+  lap.getRange(1, 1).setValue('Elszámolások').setFontWeight('bold').setFontSize(14);
+  lap.getRange(2, 1).setValue('Magánból fizetett céges számlák és a két cég egymás közötti tartozása. A robot minden futáskor frissíti.')
+    .setFontColor(SZIN.szurkeSzoveg);
+  const fejlec = (sor, cimek) => lap.getRange(sor, 1, 1, cimek.length).setValues([cimek])
+    .setBackground(SZIN.fej).setFontColor(SZIN.fejSzoveg).setFontWeight('bold');
+  const alcim = (sor, szoveg) => lap.getRange(sor, 1).setValue(szoveg).setFontWeight('bold').setFontSize(12);
+
+  let sor = 4;
+  alcim(sor++, 'Magánból fizetett céges számlák – ennyivel tartozik a cég a tulajdonosnak');
+  fejlec(sor++, ['Cég', 'Partner', 'Számlaszám', 'Kelt', 'Bruttó', 'Pénznem', 'Fizetési mód', '']);
+  const m = e.magan.sort((a, b) => (a.ceg + isoDatum_(a.s['Kelt'])).localeCompare(b.ceg + isoDatum_(b.s['Kelt']), 'hu'));
+  if (m.length) {
+    lap.getRange(sor, 1, m.length, 8).setValues(m.map(x => [x.ceg, x.s['Partner'], String(x.s['Számlaszám'] || ''), x.s['Kelt'],
+      x.s['Bruttó'], x.s['Pénznem'] || 'HUF', x.s['Fizetési mód'] || '', ugras(x.ceg, x.i)]));
+    lap.getRange(sor, 3, m.length, 1).setNumberFormat('@');
+    lap.getRange(sor, 4, m.length, 1).setNumberFormat('yyyy.mm.dd');
+    lap.getRange(sor, 5, m.length, 1).setNumberFormat('#,##0');
+    sor += m.length;
+  }
+  Object.keys(e.maganOssz).forEach(ceg => {
+    lap.getRange(sor++, 1, 1, 2).setValues([['Összesen – ' + ceg, ft(e.maganOssz[ceg]) + ' (forintos tételek)']]).setFontWeight('bold');
+  });
+
+  sor += 2;
+  alcim(sor++, 'A két cég egymás közt');
+  lap.getRange(sor++, 1).setValue('Az egymásnak kiállított számlák beszámítódnak (a kisebb tartozás a nagyobbikból levonódik, ' +
+    'a legrégebbi számlától kezdve); a cégek közti utalás is a legrégebbi nyitott számlát rendezi.').setFontColor(SZIN.szurkeSzoveg);
+  fejlec(sor++, ['Fizet', 'Kinek', 'Számlaszám', 'Kelt', 'Határidő', 'Bruttó', 'Állapot', 'Hátralék', '']);
+  if (e.kozott.length) {
+    lap.getRange(sor, 1, e.kozott.length, 9).setValues(e.kozott.map(x => [x.fizeto, x.kinek, String(x.s['Számlaszám'] || ''),
+      x.s['Kelt'], x.s['Fizetési határidő'], x.s['Bruttó'], String(x.s['Kifizetés'] || '') || 'nyitott', x.hatralek, ugras(x.fizeto, x.i)]));
+    lap.getRange(sor, 3, e.kozott.length, 1).setNumberFormat('@');
+    lap.getRange(sor, 4, e.kozott.length, 2).setNumberFormat('yyyy.mm.dd');
+    lap.getRange(sor, 6, e.kozott.length, 1).setNumberFormat('#,##0" Ft"');
+    lap.getRange(sor, 8, e.kozott.length, 1).setNumberFormat('#,##0" Ft"');
+    sor += e.kozott.length;
+  }
+  const cegek = forras.map(f => f.ceg);
+  if (cegek.length === 2) {
+    const [a, b] = cegek;
+    const ab = e.nyitott[a + '→' + b] || 0, ba = e.nyitott[b + '→' + a] || 0;
+    const net = ab - ba;
+    lap.getRange(sor++, 1, 1, 2).setValues([['Egyenleg (beszámítás után)',
+      net === 0 ? 'nincs tartozás' : (net > 0 ? a + ' tartozik: ' + b + ' felé ' : b + ' tartozik: ' + a + ' felé ') + ft(Math.abs(net))]])
+      .setFontWeight('bold');
+  }
+  [190, 300, 190, 95, 110, 120, 140, 120, 80].forEach((w, i) => lap.setColumnWidth(i + 1, w));
+}
+
 function hianyzoPdfLista_() {
   const ss = tablazat_();
   const sorok = [];

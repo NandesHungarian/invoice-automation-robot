@@ -43,7 +43,7 @@ const jo = (url) => url.includes('/commits') ? [200, JSON.stringify([{ commit: {
   assert.ok(Number(k.cacheTar.KOD_DB) >= 2, 'darabolva kerül a gyorsítótárba');
   // minden burkoló függvény létezik a robotban
   const nevek = [...betolto.matchAll(/^function (\w+)\(.*robot_\((?:'friss')?\)\.(\w+)\(/gm)];
-  assert.ok(nevek.length >= 13);
+  assert.ok(nevek.length >= 9);
   const robot = k.ctx.robot_();
   nevek.forEach(([, kulso, belso]) => { assert.equal(kulso, belso); assert.equal(typeof robot[belso], 'function', belso); });
   // 10 percen belül nem kérdezi újra a GitHubot (új futás = új környezet, ugyanaz a gyorsítótár)

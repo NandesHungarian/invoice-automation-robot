@@ -37,11 +37,7 @@ function idozitoBekapcsolasa() { return robot_('friss').idozitoBekapcsolasa(); }
 function doGet(e) { return robot_().doGet(e); }
 function doPost(e) { return robot_().doPost(e); }
 function gmailCsatolmanyokMentese() { return robot_().gmailCsatolmanyokMentese(); }
-function regiSorokJavitasa() { return robot_('friss').regiSorokJavitasa(); }
-function gmailSorokUjraolvasasa() { return robot_('friss').gmailSorokUjraolvasasa(); }
 function egyeztetes() { return robot_('friss').egyeztetes(); }
-function beolvasottFeldolgozasa() { return robot_('friss').beolvasottFeldolgozasa(); }
-function helyreallitas() { return robot_('friss').helyreallitas(); }
 function bankEgyeztetes() { return robot_('friss').bankEgyeztetes(); }
 function osszesito() { return robot_('friss').osszesito(); }
 function partnerNevekEgysegesitese() { return robot_('friss').partnerNevekEgysegesitese(); }

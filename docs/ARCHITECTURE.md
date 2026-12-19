@@ -8,7 +8,7 @@ the glossary at the end maps the main ones.
 ```
 szamlazz.hu ──push XML──▶ Cloudflare Worker ──POST──▶ Apps Script web app (doPost)
 Gmail ───────────────hourly trigger──────────────▶ Apps Script (gmailCsatolmanyokMentese)
-Drive "Invoices" folder ─hourly trigger──────────▶ Apps Script (driveFeltoltottek)
+Drive "Invoices" folder ─hourly trigger──────────▶ Apps Script (driveFeltoltottekFeldolgozasa_)
                                                       │
                      ┌────────────────────────────────┼─────────────────────────────┐
                      ▼                                ▼                             ▼
@@ -40,10 +40,11 @@ The robot is one file because the loader pulls a single file from GitHub. Inside
 
 | Module | Main functions |
 |---|---|
-| Intake | `doPost`, `gmailCsatolmanyokMentese`, `driveFeltoltottek`, `beolvasottFeldolgozasa` |
+| Intake | `doPost`, `gmailCsatolmanyokMentese`, `driveFeltoltottekFeldolgozasa_` |
 | Reading invoices | `szamlaOlvasas_`, `pdfSzoveg_`, `pdfAdatok_`, `geminiSzamlaAdatok_`, `nemSzamlaIrat_` |
 | Photos and scanned batches | `fotoCsoportok_`, `fotoSzamlaMentese_`, `kotegKezelese_`, `pdfSzetvagasa_` |
 | Bank confirmations | `bankIgazolas_`, `igazolasOlvasas_`, `bankIgazolasMentese_` |
+| Settlements | `maganbolFizetett_`, `kozottiElszamolas_`, `elszamolasokLap_` |
 | Storage | `fajlMentese_`, `utvonal_`, `sorHozzaadasa_` |
 | Reconciliation | `egyeztetes`, `bankEgyeztetes`, `bankParositas_`, `kifizetesAllapot_` |
 | Dashboard and sheet layout | `osszesito`, `kimutatasAdatok_`, `formazas_` |
@@ -98,6 +99,13 @@ within 15 minutes from the same issuer, are read together in one Gemini call. Ge
 each photo, so the PDF is built in the right order. If a date looks wrong (missing, or a year that does not fit the
 upload), Gemini is asked once more, only about the dates.
 
+**Money between the owners and the companies is tracked, not guessed.** An invoice counts as paid privately only
+if there is no transfer for it from the company account while bank data covers its date, and it was paid by card
+or cash, or the supplier never appears in the company's bank. Invoices between the two companies are offset in a
+pure function (`kozottiElszamolas_`): per direction, oldest first, transfers between the companies are applied
+first, then the smaller of the two open totals. It runs on every reconciliation, so new invoices and transfers
+are picked up without manual work.
+
 **Never guess on money.** Bank matching runs in two rounds:
 1. the invoice number appears in the transfer reference; if it is a proforma number, the advance or final invoice
    issued for that proforma (same partner, same amount, closest date) is used,
@@ -141,13 +149,18 @@ formulas, rules and charts. Run everything with `npm test`.
 | `idozitoBekapcsolasa` | installs the hourly triggers |
 | `doPost` | web app entry point for the Worker |
 | `gmailCsatolmanyokMentese` | saves invoice PDFs from Gmail |
-| `driveFeltoltottek` | processes PDFs and phone photos dropped into Drive |
+| `driveFeltoltottekFeldolgozasa_` | processes PDFs and phone photos dropped into Drive (called by the hourly run) |
 | `szamlaOlvasas_` | reads an invoice: OCR first, Gemini if needed |
 | `pdfAdatok_` | pattern-based parser for invoice text |
 | `nemSzamlaIrat_` | recognises contracts, completion certificates and quotes, which are not saved as invoices |
 | `fotoSzamlaMentese_` | reads the photos of one invoice together and joins them into one PDF |
 | `kotegKezelese_`, `pdfSzetvagasa_` | splits a scanned batch into one PDF per document |
 | `bankIgazolas_` | reads a payment confirmation printed from the netbank |
+| `bankKategoria_` | categorises bank items with no invoice: fees, tax, salary, interest, land rent, overdraft, deposit |
+| `maganbolFizetett_` | decides whether a company invoice was paid privately (card or cash, no company transfer) |
+| `kozottiElszamolas_` | offsets the two companies' invoices against each other and applies transfers between them |
+| `elszamolasokLap_` | builds the Settlements tab: privately paid invoices and the balance between the two companies |
+| `navAdatPotlas_` | fills in the payment method and due date from the PDF when the tax authority data has none |
 | `cegFelismerese_` | decides which company a document belongs to |
 | `egyeztetes` | matches NAV rows with PDFs, sets OK / MISSING PDF |
 | `bankEgyeztetes`, `bankParositas_` | imports bank transactions and matches them to invoices |

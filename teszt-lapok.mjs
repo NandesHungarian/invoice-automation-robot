@@ -1,5 +1,5 @@
 // teszt-lapok.mjs — futtatás: node teszt-lapok.mjs
-// A Számlanapló munkalapjainak kezelése (átrendezés cégenkénti lapokra,
+// A Számlanapló munkalapjainak kezelése (cégenkénti lapok,
 // szűrő, rejtett oszlopok, duplikáció-szűrés, egyeztetés) egy memóriabeli
 // ál-táblázaton, a valódi Google Sheets nélkül.
 
@@ -88,8 +88,8 @@ class Lap {
 
 const lanc = () => { const p = new Proxy({}, { get: () => () => p }); return p; };
 
-function kornyezet(regiNaplo) {
-  const lapok = [new Lap('Napló', regiNaplo)];
+function kornyezet() {
+  const lapok = [];
   const ss = {
     getSheetByName: (n) => lapok.find(l => l.nev === n) || null,
     insertSheet: (n, hely) => { const l = new Lap(n); if (hely === 0) lapok.unshift(l); else lapok.push(l); return l; },
@@ -109,30 +109,23 @@ function kornyezet(regiNaplo) {
   return { ctx, ss, props };
 }
 
-// régi közös lap, a régi oszloprenddel
-const REGI_FEJ = ['Azonosító', 'Iktatószám', 'Cég', 'Irány', 'Kelt', 'Teljesítés', 'Fizetési határidő', 'Partner',
-                  'Partner adószám', 'Számlaszám', 'Bruttó', 'Pénznem', 'PDF', 'XML', 'Forrás', 'Típus', 'Egyeztetés',
-                  'Rögzítve', 'Fizetési mód'];
-const regi = (o) => REGI_FEJ.map(h => o[h] ?? '');
+// induló sorok (a robot saját sorfelvevőjével kerülnek a cégek lapjaira)
 const naplo = [
-  REGI_FEJ,
-  regi({ 'Azonosító': 'a:be:1', 'Iktatószám': 'SZR-1', 'Cég': 'Company A', 'Irány': 'Bejövő', 'Számlaszám': '2600331', 'Teljesítés': '2026-08-31',
+  ({ 'Azonosító': 'a:be:1', 'Iktatószám': 'SZR-1', 'Cég': 'Company A', 'Irány': 'Bejövő', 'Számlaszám': '2600331', 'Teljesítés': '2026-08-31',
          'Partner adószám': '34343434-2-17', 'Bruttó': 127000, 'PDF': 'https://pdf/szept', 'Forrás': 'NAV (számlázz.hu)', 'Egyeztetés': 'OK – PDF e-mailből' }),
-  regi({ 'Azonosító': 'b:be:2', 'Iktatószám': 'SZR-2', 'Cég': 'Company B Kft.', 'Irány': 'Bejövő', 'Számlaszám': 'X-9',
+  ({ 'Azonosító': 'b:be:2', 'Iktatószám': 'SZR-2', 'Cég': 'Company B Kft.', 'Irány': 'Bejövő', 'Számlaszám': 'X-9',
          'Bruttó': 5000, 'PDF': 'nincs PDF', 'Forrás': 'NAV (számlázz.hu)' }),
-  regi({ 'Azonosító': 'pdf:aaa', 'Cég': 'Company A', 'Irány': 'Bejövő', 'Számlaszám': '2600289', 'Kelt': '2026-09-28',
+  ({ 'Azonosító': 'pdf:aaa', 'Cég': 'Company A', 'Irány': 'Bejövő', 'Számlaszám': '2600289', 'Kelt': '2026-09-28',
          'Partner adószám': '34343434-2-17', 'Bruttó': 127000, 'PDF': 'https://pdf/szept', 'Forrás': 'Gmail', 'Fizetési mód': 'átutalás' }),
 ];
 
-const { ctx, ss } = kornyezet(naplo);
+const { ctx, ss } = kornyezet();
 const [companya, companyb] = ctx.lapok_();
 assert.equal(companya.getName(), 'Company A');
 assert.equal(companyb.getName(), 'Company B Kft.');
+naplo.forEach(o => ctx.sorHozzaadasa_(o['Cég'] === 'Company A' ? companya : companyb, o));
 
-// a régi lap elrejtve, átnevezve; a sorok cégenként szétosztva, új oszloprendben
-const regiLap = ss.getSheetByName('Napló (régi)');
-assert.ok(regiLap && regiLap.elrejtve);
-assert.equal(ss.getSheetByName('Napló'), null);
+// a sorok a cégek lapjain, az OSZLOPOK szerinti sorrendben
 const fej = companya.c[0];
 assert.equal(fej[0], 'Irány', 'az első oszlop már nem az Azonosító');
 assert.equal(companya.c.length, 3);
@@ -319,23 +312,17 @@ assert.equal(ctx.azonKeres_('pdf:rcp').sheet.getName(), '_összevont e-mailes so
 {
   const regiFej = ['Irány', 'Kelt', 'Teljesítés', 'Fizetési határidő', 'Partner', 'Partner adószám', 'Számlaszám', 'Bruttó',
                    'Pénznem', 'Fizetési mód', 'Egyeztetés', 'PDF', 'XML', 'Forrás', 'Típus', 'Rögzítve', 'Cég', 'Azonosító', 'Iktatószám'];
-  const k2 = kornyezet([]);
-  k2.props.ATRENDEZVE = '1';
+  const k2 = kornyezet();
   k2.ss.lapok.push(new Lap('Company A', [regiFej, regiFej.map(h => h === 'XML' ? 'https://xml' : h === 'PDF' ? 'https://pdf' : '')]));
   const lap = k2.ctx.lap_('Company A');
   assert.equal(lap.c[0].indexOf('E-számla'), lap.c[0].indexOf('PDF') + 1);
   assert.equal(lap.c[1][lap.c[0].indexOf('XML')], 'https://xml', 'az adatok a helyükön maradnak');
 }
 
-// az archív lap ismétlődései kitakarítódnak, és ugyanaz a sor nem kerül oda újra
+// ugyanaz a sor nem kerül újra az archív lapra
 {
   const archLap = ss.getSheetByName('_összevont e-mailes sorok');
-  const af = archLap.c[0];
-  const minta = archLap.c[1].slice();
-  archLap.c.push(minta.slice(), minta.slice(), minta.slice());
   ctx.egyeztetes();
-  const azonok = archLap.c.slice(1).map(r => r[af.indexOf('Azonosító')]);
-  assert.equal(new Set(azonok).size, azonok.length, 'nincs ismétlődés az archívban');
   const db = archLap.c.length;
   ctx.egyeztetes(); ctx.egyeztetes();
   assert.equal(archLap.c.length, db, 'újabb futások nem másolnak újra');
